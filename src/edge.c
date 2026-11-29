@@ -1640,8 +1640,10 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
-/** One punch round: PROBE+REGISTER back-to-back at the peer's latest known
- *  address (IPv6 only when both sides have a usable IPv6, else IPv4). */
+/** One punch round: PROBE+REGISTER at every usable address family of the peer
+ *  (IPv6 first, then IPv4). Dual-path: a blocked family no longer starves the
+ *  punch; whichever family completes the handshake first becomes the active
+ *  direct path (set_peer_operational), the other stays unused. */
 static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
 {
     int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
@@ -1650,7 +1652,8 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
         send_register(eee, &peer->sock6);
-    } else if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
+    }
+    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
         send_probe(eee, &peer->sock, peer->mac_addr);
         send_register(eee, &peer->sock);
     }
