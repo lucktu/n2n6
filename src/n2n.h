@@ -248,6 +248,10 @@ typedef char macstr_t[N2N_MACSTR_SIZE];
 #define N2N_NAT_RELAY_CAPABLE(t) ( (t) == N2N_NAT_FULL_CONE || \
                                    (t) == N2N_NAT_RESTRICTED )
 
+/* Ring of a peer's SN-observed public ports, used to predict the next
+ * symmetric-NAT allocation (see peer_observe_port() in edge.c). */
+#define P2P_OBS_SLOTS  8
+
 struct peer_info {
     struct peer_info *  next;
     n2n_community_t     community_name;
@@ -264,6 +268,7 @@ struct peer_info {
     char                os_name[16];
     uint32_t            assigned_ip;
     time_t              punch_start_time;
+    time_t              last_punch_probe;  /* edge: last PROBE/round sent within this attempt */
     uint8_t             punch_failed;
     time_t              punch_reset_time;
     time_t              lan_punch_start;   /* when LAN punch started, 0=not started */
@@ -272,10 +277,16 @@ struct peer_info {
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
-    uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
-    time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             register_retry_count; /* edge: PROBE_ACK-armed REGISTER retransmits (1s x 3) */
+    time_t              last_register_sent;   /* edge: last REGISTER retransmit time */
+    uint8_t             punch_round;       /* edge: spray-round counter within a retry attempt */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
+    uint16_t            obs_port[P2P_OBS_SLOTS]; /* edge: peer's SN-side public port history */
+    uint32_t            obs_ip;            /* edge: IPv4 the ring belongs to (0 = none yet) */
+    uint8_t             obs_count;         /* edge: valid entries in obs_port */
+    uint8_t             obs_next;          /* edge: ring write index */
+    uint16_t            pred_port;         /* edge: predicted next public port (0 = none) */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */
     n2n_sock_t          last_p2p_log_addr;
     n2n_sock_t          temp_local_sock;   /* dynamically selected best local IP for this peer */
@@ -286,6 +297,9 @@ struct peer_info {
     time_t              sn_fwd_first;      /* sn: first time this edge's unicast data was relayed via SN (0=never); gates community-relay announcement */
     uint8_t             last_fwd_mac[N2N_MAC_SIZE]; /* sn: last unicast peer this edge's data was relayed to (communicating-pair tracking) */
     time_t              last_fwd_time;     /* sn: time of that last relayed unicast (0=never) */
+    n2n_sock_t          last_reg_sock;     /* sn: previous IPv4 mapping, dual-sent while the port oscillates */
+    time_t              dual_send_until;   /* sn: dual-send window end for last_reg_sock (0=none) */
+    time_t              last_fwd_spray;    /* sn: last relay port-spray time (3s throttle) */
     uint8_t             relay_willing;     /* sn: edge's relay stance: 0=refuse,1=default,2=willing,3=force */
     time_t              relay_adv_live;    /* sn: last time this peer was advertised AS the community relay (0=never) */
     /* Compact packet protocol support (version 0xE5 header) */
@@ -483,6 +497,17 @@ struct n2n_edge
 
     size_t              sn_idx;
     size_t              sn_num;
+    /* Punch-time sn2 parking: while a punch is pending the edge behaves like a
+     * single-supernode deployment (same twin NAT probing, no brother traffic);
+     * the brother only refines NAT classification after punching. */
+    int                 sn2_deferred;
+    size_t              sn_num_saved;
+    n2n_sock_t          sn_query_saved;
+    /* The ACK-learned brother's text is stored at once, but its sock is
+     * resolved only on an idle tick: getaddrinfo() can block for seconds on
+     * a slow DNS and must never run mid-punch. */
+    int                 sn2_resolve_pending;
+    time_t              sn2_resolve_retry_at;
     n2n_sn_name_t       sn_ip_array[N2N_EDGE_NUM_SUPERNODES];
     n2n_auth_t          sn_tokens[N2N_EDGE_NUM_SUPERNODES];
     int                 token_configured;

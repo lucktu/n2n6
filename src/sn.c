@@ -19,6 +19,13 @@
 /** An edge relayed here within this window is "communicating": its pair's address change gets a direct PUNCH */
 #define SN_FWD_PUNCH_ACTIVE_SECS    30
 
+/* Port spray for hard-NAT peers: relayed data also probes neighbouring ports,
+ * so a symmetric NAT mapping keeps getting carved while direct punching fails. */
+#define SN_FWD_SPRAY_RADIUS         16
+#define SN_FWD_SPRAY_INTERVAL       3
+/* Dual-send window: keep feeding the mapping a peer just left while its port oscillates. */
+#define SN_DUAL_SEND_SECS           30
+
 /** maximum length of command line arguments */
 #define MAX_CMDLINE_BUFFER_LENGTH       4096
 
@@ -1108,6 +1115,30 @@ static int is_private_ipv4(const uint8_t addr[IPV4_SIZE])
     return 0;
 }
 
+/* Rebuild the per-edge sockets array that gets handed to peers.
+ * Invariant: sockets[0] = public primary (IPv4 preferred, IPv6 fallback),
+ * sockets[1] = the edge's private LAN IPv4 only, num_sockets <= 2.
+ * The previous append-if-present form could write sockets[2] (past the
+ * two-element array) when IPv4, IPv6 and a LAN address were all known, and it
+ * let a public/IPv6 endpoint occupy the LAN slot, so peers "punched" at a LAN
+ * address that could not answer. */
+static void sn_rebuild_sockets( struct peer_info * scan,
+                                uint8_t local_sock_ena, const n2n_sock_t * local_sock )
+{
+    scan->num_sockets = 0;
+
+    if (scan->sock.family == AF_INET)
+        scan->sockets[scan->num_sockets++] = scan->sock;
+    else if (scan->sock6.family == AF_INET6)
+        scan->sockets[scan->num_sockets++] = scan->sock6;
+
+    if (local_sock_ena && local_sock &&
+        local_sock->family == AF_INET && local_sock->port != 0 &&
+        is_private_ipv4(local_sock->addr.v4) &&
+        scan->num_sockets < 2)
+        scan->sockets[scan->num_sockets++] = *local_sock;
+}
+
 /* Find a live promoted entry (mac + community, not expired).
  * Expired slots are lazily cleared on the way. */
 static struct promoted_peer * find_promoted( n2n_sn_t *sss,
@@ -1202,6 +1233,18 @@ static int community_sn1_refresh( n2n_sn_t *sss,
         found = 1;
     }
     return found;
+}
+
+/* Remember the IPv4 mapping a peer is about to leave, so relayed data can be
+ * dual-sent to it while the NAT port oscillates. */
+static void sn_park_prev_sock(struct peer_info * peer, const n2n_sock_t * next, time_t now) {
+    if (peer->sock.family != AF_INET || next->family != AF_INET)
+        return;
+    if (peer->sock.port == next->port &&
+        memcmp(peer->sock.addr.v4, next->addr.v4, IPV4_SIZE) == 0)
+        return;
+    peer->last_reg_sock = peer->sock;
+    peer->dual_send_until = now + SN_DUAL_SEND_SECS;
 }
 
 static int update_edge( n2n_sn_t * sss,
@@ -1657,19 +1700,8 @@ static int update_edge( n2n_sn_t * sss,
         scan->next = sss->edges;
         sss->edges = scan;
 
-        /* Build sockets array for hole-punching.
-        * sockets[0] = primary (connect_family), sock6 = IPv6 (if available) */
-        scan->num_sockets = 0;
-        if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-            scan->sockets[scan->num_sockets++] = scan->sock6;
-        } else if (scan->sock.family == AF_INET) {
-            scan->sockets[scan->num_sockets++] = scan->sock;
-        } else if (scan->sock6.family == AF_INET6) {
-            scan->sockets[scan->num_sockets++] = scan->sock6;
-        }
-        if (local_sock_ena && local_sock) {
-            scan->sockets[scan->num_sockets++] = *local_sock;
-        }
+        /* Build sockets array for hole-punching (invariant: see sn_rebuild_sockets). */
+        sn_rebuild_sockets( scan, local_sock_ena, local_sock );
 
         {
             struct in_addr vip_addr;
@@ -1763,31 +1795,14 @@ static int update_edge( n2n_sn_t * sss,
                 if (sender_sock->family == AF_INET6) {
                     int had_sock6 = (scan->sock6.family == AF_INET6);
                     memcpy(&scan->sock6, sender_sock, sizeof(n2n_sock_t));
-                    scan->num_sockets = 0;
-                    if (scan->sock.family == AF_INET) {
-                        scan->sockets[scan->num_sockets++] = scan->sock;
-                    }
-                    if (scan->sock6.family == AF_INET6) {
-                        scan->sockets[scan->num_sockets++] = scan->sock6;
-                    }
-                    if (local_sock_ena && local_sock) {
-                        scan->sockets[scan->num_sockets++] = *local_sock;
-                    }
+                    sn_rebuild_sockets( scan, local_sock_ena, local_sock );
                     scan->last_seen = now;
                     return had_sock6 ? 0 : 1;
                 }
                 /* IPv4 alt: primary was IPv6 */
+                sn_park_prev_sock(scan, sender_sock, now);
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
-                scan->num_sockets = 0;
-                if (scan->sock.family == AF_INET) {
-                    scan->sockets[scan->num_sockets++] = scan->sock;
-                }
-                if (scan->sock6.family == AF_INET6) {
-                    scan->sockets[scan->num_sockets++] = scan->sock6;
-                }
-                if (local_sock_ena && local_sock) {
-                    scan->sockets[scan->num_sockets++] = *local_sock;
-                }
+                sn_rebuild_sockets( scan, local_sock_ena, local_sock );
                 scan->last_seen = now;
                 return 1;
             }
@@ -1800,6 +1815,7 @@ static int update_edge( n2n_sn_t * sss,
                 memcpy(&(scan->sock6), sender_sock, sizeof(n2n_sock_t));
                 /* Don't clear sock - it may have IPv4 from earlier registration */
             } else {
+                sn_park_prev_sock(scan, sender_sock, now);
                 memcpy(&(scan->sock), sender_sock, sizeof(n2n_sock_t));
                 /* Don't clear sock6 - it may have IPv6 from earlier registration */
                 /* IPv4-only registration: use edge-reported GUA as sock6
@@ -1821,19 +1837,8 @@ static int update_edge( n2n_sn_t * sss,
                         macaddr_str( mac_buf, edgeMac ),
                         sock_to_cstr( sockbuf, sender_sock ) );
 
-            /* Build sockets array for hole-punching.
-            * sockets[0] = primary (connect_family), sock6 = IPv6 (if available) */
-            scan->num_sockets = 0;
-            if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                scan->sockets[scan->num_sockets++] = scan->sock6;
-            } else if (scan->sock.family == AF_INET) {
-                scan->sockets[scan->num_sockets++] = scan->sock;
-            } else if (scan->sock6.family == AF_INET6) {
-                scan->sockets[scan->num_sockets++] = scan->sock6;
-            }
-            if (local_sock_ena && local_sock) {
-                scan->sockets[scan->num_sockets++] = *local_sock;
-            }
+            /* Build sockets array for hole-punching (invariant: see sn_rebuild_sockets). */
+            sn_rebuild_sockets( scan, local_sock_ena, local_sock );
 
             scan->last_seen = now;
             return 3;  /* known edge whose address changed: the community must
@@ -1925,7 +1930,8 @@ static ssize_t sendto_sock(n2n_sn_t * sss,
 static ssize_t sn_send_to_peer(n2n_sn_t * sss,
                                struct peer_info * peer,
                                const uint8_t * pktbuf,
-                               size_t pktsize) {
+                               size_t pktsize,
+                               int relay_data) {
     if (peer->ws && peer->ws->state == WS_OPEN) {
         /* ws_send failure drops the packet only — never CLOSE: TCP-buffer-full (EAGAIN)
          * must not kill the connection; liveness is ws_recv's job. */
@@ -1933,7 +1939,41 @@ static ssize_t sn_send_to_peer(n2n_sn_t * sss,
     }
     /* Prefer IPv4 for forwarding; do not send to both address families. */
     if (peer->sock.family == AF_INET) {
-        return sendto_sock(sss, &peer->sock, pktbuf, pktsize);
+        ssize_t sent = sendto_sock(sss, &peer->sock, pktbuf, pktsize);
+
+        if (relay_data) {
+            time_t now = time(NULL);
+
+            /* Mapping oscillation: keep feeding the address the peer just left. */
+            if (peer->last_reg_sock.family == AF_INET &&
+                now < peer->dual_send_until) {
+                sendto_sock(sss, &peer->last_reg_sock, pktbuf, pktsize);
+            }
+
+            /* NAT3/4: spray neighbouring ports so relayed data keeps carving
+             * mappings and eventually lands on the peer's real one. */
+            if ((peer->nat_type == N2N_NAT_SYMMETRIC ||
+                 peer->nat_type == N2N_NAT_PORT_RESTRICT) &&
+                peer->sock.port != 0 &&
+                peer->sock.addr.v4[0] != 127 &&
+                (peer->last_fwd_spray == 0 ||
+                 now - peer->last_fwd_spray >= SN_FWD_SPRAY_INTERVAL)) {
+                n2n_sock_t probe = peer->sock;
+                int d;
+
+                peer->last_fwd_spray = now;
+                for (d = -SN_FWD_SPRAY_RADIUS; d <= SN_FWD_SPRAY_RADIUS; d++) {
+                    int port;
+
+                    if (d == 0) continue;
+                    port = (int)peer->sock.port + d;
+                    if (port < 1 || port > 65535) continue;
+                    probe.port = (uint16_t)port;
+                    sendto_sock(sss, &probe, pktbuf, pktsize);
+                }
+            }
+        }
+        return sent;
     }
     if (peer->sock6.family == AF_INET6) {
         return sendto_sock(sss, &peer->sock6, pktbuf, pktsize);
@@ -2062,7 +2102,7 @@ static void shaper_drain(n2n_sn_t *sss, struct community_stats *s)
             continue;
         }
         if (!rate_admit(s, sl->len)) break; /* out of credit: wait for refill */
-        if (sn_send_to_peer(sss, peer, sl->buf, sl->len) == (ssize_t)sl->len) {
+        if (sn_send_to_peer(sss, peer, sl->buf, sl->len, 1) == (ssize_t)sl->len) {
             ++(sss->stats.fwd);
             sss->stats.last_fwd = now;
             update_community_traffic(s, sl->len, now);
@@ -2126,7 +2166,7 @@ static int try_forward( n2n_sn_t * sss,
                           ? &scan->sock6 : &scan->sock;
 
     /* WS edge goes via ws_send, otherwise UDP primary/fallback address families */
-    data_sent_len = sn_send_to_peer( sss, scan, pktbuf, pktsize );
+    data_sent_len = sn_send_to_peer( sss, scan, pktbuf, pktsize, 1 );
 
     if ( data_sent_len == pktsize )
     {
@@ -2606,8 +2646,9 @@ static int try_broadcast( n2n_sn_t * sss,
                                    scan->sock6.family == AF_INET6)
                                   ? &scan->sock6 : &scan->sock;
 
-            /* WS edge goes via ws_send, otherwise UDP */
-            data_sent_len = sn_send_to_peer(sss, scan, pktbuf, pktsize);
+            /* WS edge goes via ws_send, otherwise UDP. No spray on broadcast
+             * fan-out: it would multiply every packet by the member count. */
+            data_sent_len = sn_send_to_peer(sss, scan, pktbuf, pktsize, 0);
             if(data_sent_len != (ssize_t)pktsize)
             {
                 ++(sss->stats.errors);
@@ -2763,16 +2804,15 @@ static void send_fc_probe_request( n2n_sn_t *sss,
         }
     }
     /* Fallback: brother table has no live little brother (or it registered
-     * only on IPv6) — use our [-b] address directly. */
-    if ( !sent && sss->backup_addr_text[0] != '\0' )
+     * only on IPv6) — use our [-b] address directly. Packet path: use the
+     * cached resolution only; the brother_reg tick keeps it warm. Never
+     * resolve here — getaddrinfo() can block the whole SN for seconds on a
+     * slow DNS exactly when edges are registering and waiting for ACKs. */
+    if ( !sent && sss->backup_resolved_valid &&
+         sss->backup_resolved.family == AF_INET )
     {
-        n2n_sock_t bs;
-        if ( resolve_my_brother_addr( sss, &bs, now ) == 0 &&
-             bs.family == AF_INET )
-        {
-            sendto_sock( sss, &bs, pkt, sizeof(pkt) );
-            sent = 1;
-        }
+        sendto_sock( sss, &sss->backup_resolved, pkt, sizeof(pkt) );
+        sent = 1;
     }
     if ( sent )
     {
@@ -2876,7 +2916,7 @@ static void push_nat_to_community( n2n_sn_t *sss,
                                 (now - changed->last_fwd_time) < SN_FWD_PUNCH_ACTIVE_SECS &&
                                 memcmp(changed->last_fwd_mac, p->mac_addr, N2N_MAC_SIZE) == 0)) );
         if ( communicating ) continue;
-        sn_send_to_peer( sss, p, pibuf, pix );
+        sn_send_to_peer( sss, p, pibuf, pix, 0 );
     }
     traceEvent(TRACE_DEBUG, "pushed NAT change of %s to community",
                macaddr_str(mac_buf, changed->mac_addr));
@@ -2989,7 +3029,7 @@ static void advertise_relay_to( n2n_sn_t *sss,
     pi.aflags |= N2N_NAT_AFLAGS(relay->nat_type);
 
     encode_PEER_INFO( pibuf, &pix, &pi_cmn, &pi );
-    sn_send_to_peer( sss, dest, pibuf, pix );
+    sn_send_to_peer( sss, dest, pibuf, pix, 0 );
 }
 
 /* When the supernode actually relays unicast traffic between <req_mac> and
@@ -4125,17 +4165,21 @@ static int process_udp( n2n_sn_t * sss,
                 int is_little = 0;
                 if ( reg.aflags & N2N_AFLAGS_BROTHER_REPLY )
                 {
-                    n2n_sock_t backup_addr;
-                    if ( resolve_my_brother_addr( sss, &backup_addr, now ) == 0 &&
-                         sender_n2n.family == backup_addr.family )
+                    /* Packet path: compare against the cached resolution only
+                     * — the brother_reg tick keeps it warm; never resolve in
+                     * a packet handler. */
+                    const n2n_sock_t *backup_addr = sss->backup_resolved_valid
+                                                    ? &sss->backup_resolved : NULL;
+                    if ( backup_addr &&
+                         sender_n2n.family == backup_addr->family )
                     {
                         if ( sender_n2n.family == AF_INET &&
-                             memcmp( sender_n2n.addr.v4, backup_addr.addr.v4, IPV4_SIZE ) == 0 &&
-                             sender_n2n.port == backup_addr.port )
+                             memcmp( sender_n2n.addr.v4, backup_addr->addr.v4, IPV4_SIZE ) == 0 &&
+                             sender_n2n.port == backup_addr->port )
                             is_little = 1;
                         else if ( sender_n2n.family == AF_INET6 &&
-                                  memcmp( sender_n2n.addr.v6, backup_addr.addr.v6, IPV6_SIZE ) == 0 &&
-                                  sender_n2n.port == backup_addr.port )
+                                  memcmp( sender_n2n.addr.v6, backup_addr->addr.v6, IPV6_SIZE ) == 0 &&
+                                  sender_n2n.port == backup_addr->port )
                             is_little = 1;
                     }
                 }
@@ -4448,10 +4492,13 @@ static int process_udp( n2n_sn_t * sss,
                                    find_peer_by_mac(sss->edges, reg.edgeMac),
                                    cmn.community, is_new_edge == 3 );
 
-        /* New edge (==1) or recreated mapping (==3) gets one full-cone probe
-         * chance; ==2 (NAT type change, same address) does NOT re-probe:
-         * the mapping never changed, an out-of-window probe buys nothing. */
-        if ( is_new_edge == 1 || is_new_edge == 3 || (reg.aflags & N2N_AFLAGS_NAT_REPROBE) )
+        /* Full-cone probing is now EDGE-DRIVEN: a brand-new edge (==1) or one
+         * whose mapping was just recreated (==3) is inside its punch window,
+         * and the brother's N2NF probes landing on its public port measurably
+         * disturb hole-punching (dead-brother A/B, 2026-12-09). The edge sets
+         * N2N_AFLAGS_NAT_REPROBE itself once punching is done; keep honoring
+         * that flag (and the manual mgmt re-probe) here. */
+        if ( reg.aflags & N2N_AFLAGS_NAT_REPROBE )
             send_fc_probe_request( sss, reg.edgeMac, &(ack.sock), now );
 
         /* Remember the edge's relay stance so find_community_relay can prefer
@@ -4962,6 +5009,19 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
         exit(-2);
     }
     traceEvent( TRACE_NORMAL, "supernode is listening on UDP %u (management)", sss.mgmt_port );
+
+    /* Warm the brother resolution cache BEFORE serving packets: with a slow
+     * DNS this one-time stall happens while no edge is waiting for an ACK,
+     * instead of inside the first brother_reg tick among edge registrations. */
+    if ( sss.backup_addr_text[0] )
+    {
+        n2n_sock_t warm;
+        if ( resolve_my_brother_addr( &sss, &warm, time(NULL) ) == 0 )
+            traceEvent( TRACE_NORMAL, "Brother supernode pre-resolved" );
+        else
+            traceEvent( TRACE_WARNING, "Brother supernode address not resolvable yet, will retry in background" );
+    }
+
     traceEvent(TRACE_NORMAL, "supernode started");
 
 #if defined(N2N_HAVE_DAEMON)
@@ -5388,16 +5448,20 @@ static int resolve_brother_addr(const char *text, n2n_sock_t *out)
 }
 
 /* resolve_my_brother_addr: resolve our [-b] little-brother (sn2) address
- * with a 300-second cache so the brother_reg handler can compare a sender's
- * IP against the resolved sn2 address without calling getaddrinfo() every
- * heartbeat. Returns 0 on success, -1 if -b is unconfigured or resolution
- * failed. */
+ * ONCE and cache it for the SN's lifetime. A successful resolution is never
+ * re-resolved: getaddrinfo() blocks the single-threaded SN loop, and even a
+ * "slow but successful" lookup (evening congestion, resolver timeouts)
+ * stalls every edge's signaling for seconds — each stall measurably costs
+ * direct connects across the whole community. DNS changes to the brother
+ * therefore require an SN restart; that is acceptable for a stable -b
+ * target. A FAILED resolution is retried at most every 300 seconds.
+ * Returns 0 on success, -1 if -b is unconfigured or resolution failed. */
 static int resolve_my_brother_addr( n2n_sn_t *sss, n2n_sock_t *out, time_t now )
 {
     if ( sss->backup_addr_text[0] == '\0' )
         return -1;
 
-    if ( !sss->backup_resolved_valid || (now - sss->backup_resolved_time > 300) )
+    if ( !sss->backup_resolved_valid )
     {
         memset( &sss->backup_resolved, 0, sizeof(sss->backup_resolved) );
         if ( resolve_brother_addr( sss->backup_addr_text, &sss->backup_resolved ) == 0 )
@@ -5408,6 +5472,9 @@ static int resolve_my_brother_addr( n2n_sn_t *sss, n2n_sock_t *out, time_t now )
         else
         {
             sss->backup_resolved_valid = 0;
+            /* Negative cache: a failing/slow DNS must not turn every
+             * heartbeat into a blocking getaddrinfo() retry. */
+            sss->backup_resolved_time  = now;
         }
     }
     if ( !sss->backup_resolved_valid ) return -1;
