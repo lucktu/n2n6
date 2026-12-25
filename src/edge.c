@@ -5089,14 +5089,15 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
      * through their private addresses (the WAN path dies on NAT hairpin).
      * Previously a dual-stack supernode took a branch that only REGISTERed to
      * sock6, so such peers never tried LAN and same-ONU direct always failed. */
-    try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending,
-                       ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-                         !eee->sn_ipv6_support ) ? &pending->sock6 : NULL );
+    try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, NULL );
 
-    /* Dual-stack supernode: sock6 is a real observed endpoint - probe it in
-     * parallel (the LAN/WAN flow above already started the IPv4 side). */
-    if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-         eee->sn_ipv6_support )
+    /* IPv6: as soon as BOTH sides have a public IPv6 address, REGISTER it in
+     * parallel. The supernode's own stack support is irrelevant - the peer's
+     * address came from its own registration and our own_v6 came from the SN
+     * reflection, so a dual-stack pair can punch over IPv6 even when the SN
+     * itself only talks IPv4. */
+    if ( pending->sock6.family == AF_INET6 && !is_empty_ip_address(&pending->sock6) &&
+         eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1 )
     {
         try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
     }
