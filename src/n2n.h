@@ -268,12 +268,15 @@ struct peer_info {
     time_t              punch_reset_time;
     time_t              lan_punch_start;   /* when LAN punch started, 0=not started */
     uint8_t             lan_punch_done;    /* 1=LAN succeeded or timed out, proceed to WAN */
+    time_t              last_lan_sent;     /* time last LAN REGISTER was sent */
     time_t              last_probe_sent;   /* time last keepalive PROBE was sent */
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
-    uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
-    time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    time_t              last_punch_probe;  /* time last punch PROBE was sent */
+    uint8_t             register_retry_count; /* REGISTER retries after PROBE_ACK */
+    time_t              last_register_sent;   /* time last PROBE_ACK-triggered REGISTER was sent */
+    uint8_t             psp_logged;        /* PsP log dedup flag */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */
@@ -393,6 +396,7 @@ extern char * sock_to_cstr( n2n_sock_str_t out,
                             const n2n_sock_t * sock );
 
 extern uint32_t ip4_prefixlen_to_netmask(uint8_t prefixlen);
+extern int ipv4_is_nonpublic(const uint8_t addr[IPV4_SIZE]);
 
 extern int sock_equal( const n2n_sock_t * a,
                        const n2n_sock_t * b );
@@ -588,7 +592,7 @@ struct n2n_edge
     uint8_t             nat_sym_tries;  /* attempts spent on the one-shot symmetric check */
     uint8_t             nat_final;      /* 1: verdict frozen, twin check spent (cleared on restart / mapping change) */
     uint8_t             nat_reprobe;    /* one-shot: next sn1 registration re-triggers the brother's N2NF probe */
-    uint8_t             punch_round_reg; /* one-shot: next registration carries the punch-round flag */
+
     time_t              nat_revert_at;  /* mgmt "n" fixed-port: rebind the local port at this time (0 = none) */
     time_t              nat_refresh_start; /* mgmt "n" refresh start; hard cap forces freeze/restore even if sn2 never answers */
     uint8_t             nat_rebuild_tries; /* rebuilds already run; capped so a sick environment eventually freezes */

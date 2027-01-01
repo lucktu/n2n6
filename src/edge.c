@@ -65,8 +65,7 @@
 #define IFACE_UPDATE_INTERVAL           (30) /* sec. How long it usually takes to get an IP lease. */
 #define TAP_RESTART_RETRY_INTERVAL      (10) /* sec. Retry gap after a failed TAP reopen. */
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
-#define PUNCH_ROUNDS                    5    /* punch rounds before giving up */
-#define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
+#define PUNCH_TIMEOUT                   7    /* sec: give up hole-punch after this */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
@@ -1068,9 +1067,8 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
                 if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
                     struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
                     uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ((addr_ip >> 24) == 10) ||
-                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                                     ((addr_ip >> 16) == (192 << 8 | 168));
+                    int is_private = ipv4_is_nonpublic((const uint8_t *)&pAddr->sin_addr.s_addr) &&
+                                     (addr_ip >> 24) != 127;
                     if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                         /* Skip if same as local_sock (already checked) */
                         if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
@@ -1116,9 +1114,8 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
             
             pAddr = (struct sockaddr_in *)ifa->ifa_addr;
             addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ((addr_ip >> 24) == 10) ||
-                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                         ((addr_ip >> 16) == (192 << 8 | 168));
+            is_private = ipv4_is_nonpublic((const uint8_t *)&pAddr->sin_addr.s_addr) &&
+                         (addr_ip >> 24) != 127;
             if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                 /* Skip if same as local_sock (already checked) */
                 if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
@@ -1150,51 +1147,58 @@ static void send_register( n2n_edge_t * eee,
 }
 
 
-/** Automatically detect LAN IP address for same-NAT direct connect.
- *  Uses connect()+getsockname() to find the exit IP towards supernode.
- *  Only uses the result if it's a private IP address. */
-static void set_localip( n2n_edge_t * eee )
+/** Refresh LAN IP/port for same-NAT direct connect after socket setup/rebind.
+ *  Uses connect()+getsockname() to find the exit IP towards supernode. */
+static void refresh_local_sock( n2n_edge_t * eee )
 {
     n2n_sock_str_t sockbuf;
-    eee->local_sock_ena = 0;
 
     struct sockaddr_in sa2;
     socklen_t sa2_len = sizeof(sa2);
-    if (getsockname(eee->udp_sock, (struct sockaddr*)&sa2, &sa2_len) < 0) return;
+    if (eee->udp_sock < 0 || getsockname(eee->udp_sock, (struct sockaddr*)&sa2, &sa2_len) < 0)
+        return;
     uint16_t local_port = ntohs(sa2.sin_port);
 
     struct sockaddr_in sa, sa_sn;
     socklen_t sa_len = sizeof(sa);
+    int probed = 0;
 #ifdef _WIN32
     SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == INVALID_SOCKET) return;
+    if (fd != INVALID_SOCKET)
 #else
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return;
+    if (fd >= 0)
 #endif
-    fill_sockaddr((struct sockaddr*)&sa_sn, sizeof(sa_sn), &eee->supernode);
-    if (connect(fd, (struct sockaddr*)&sa_sn, sizeof(sa_sn)) == 0 &&
-        getsockname(fd, (struct sockaddr*)&sa, &sa_len) == 0 &&
-        sa.sin_family == AF_INET && sa.sin_addr.s_addr != 0)
     {
-        uint32_t ip = ntohl(sa.sin_addr.s_addr);
-        int is_private = ((ip >> 24) == 10) ||
-                         ((ip & 0xFFF00000) == 0xAC100000) ||
-                         ((ip >> 16) == (192 << 8 | 168));
-        if (is_private && ip != ntohl(eee->device.ip_addr)) {
-            eee->local_sock.family = AF_INET;
-            eee->local_sock.port   = local_port;
-            memcpy(eee->local_sock.addr.v4, &sa.sin_addr.s_addr, IPV4_SIZE);
-            eee->local_sock_ena = 1;
+        fill_sockaddr((struct sockaddr*)&sa_sn, sizeof(sa_sn), &eee->supernode);
+        if (eee->supernode.family == AF_INET &&
+            connect(fd, (struct sockaddr*)&sa_sn, sizeof(sa_sn)) == 0 &&
+            getsockname(fd, (struct sockaddr*)&sa, &sa_len) == 0 &&
+            sa.sin_family == AF_INET && sa.sin_addr.s_addr != 0)
+        {
+            uint32_t ip = ntohl(sa.sin_addr.s_addr);
+            int is_private = ipv4_is_nonpublic((const uint8_t *)&sa.sin_addr.s_addr) &&
+                             (ip >> 24) != 127;
+            probed = 1;
+            if (is_private && ip != ntohl(eee->device.ip_addr)) {
+                eee->local_sock.family = AF_INET;
+                eee->local_sock.port   = local_port;
+                memcpy(eee->local_sock.addr.v4, &sa.sin_addr.s_addr, IPV4_SIZE);
+                eee->local_sock_ena = 1;
+            } else {
+                eee->local_sock_ena = 0;
+            }
         }
+        closesocket(fd);
     }
-    closesocket(fd);
+    if (!probed && eee->local_sock_ena && eee->local_sock.family == AF_INET)
+        eee->local_sock.port = local_port;
 
     if (eee->local_sock_ena)
         traceEvent(TRACE_NORMAL, "Local lan socket: %s",
                    sock_to_cstr(sockbuf, &eee->local_sock));
     else
-        traceEvent(TRACE_WARNING, "set_localip: no private lan address found");
+        traceEvent(TRACE_WARNING, "refresh_local_sock: no private lan address found");
     
     /* Collect additional local IPs for multi-homed hosts */
     eee->local_socks_count = 0;
@@ -1211,9 +1215,8 @@ static void set_localip( n2n_edge_t * eee )
                 if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
                     struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
                     uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ((addr_ip >> 24) == 10) ||
-                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                                     ((addr_ip >> 16) == (192 << 8 | 168));
+                    int is_private = ipv4_is_nonpublic((const uint8_t *)&pAddr->sin_addr.s_addr) &&
+                                     (addr_ip >> 24) != 127;
                     if (!is_private || addr_ip == ntohl(eee->device.ip_addr)) {
                         pUnicast = pUnicast->Next;
                         continue;
@@ -1258,9 +1261,8 @@ static void set_localip( n2n_edge_t * eee )
             
             pAddr = (struct sockaddr_in *)ifa->ifa_addr;
             addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ((addr_ip >> 24) == 10) ||
-                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                         ((addr_ip >> 16) == (192 << 8 | 168));
+            is_private = ipv4_is_nonpublic((const uint8_t *)&pAddr->sin_addr.s_addr) &&
+                         (addr_ip >> 24) != 127;
             if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                 /* Skip if same as local_sock */
                 if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
@@ -1281,6 +1283,43 @@ static void set_localip( n2n_edge_t * eee )
 }
 
 /** Send a QUERY_PEER packet to supernode asking for target's address. */
+static void send_query_peer( n2n_edge_t * eee, const n2n_mac_t targetMac );
+
+#define PEER_ACTIVE_COMM_SECS 30
+
+/* Active pair only: live direct keepalive or relay traffic within window. */
+static int peer_is_active( const struct peer_info *p, time_t now )
+{
+    if (!p) return 0;
+    if (p->direct_seen != 0) return 1;
+    if (p->last_query_sent != 0 &&
+        (now - p->last_query_sent) <= PEER_ACTIVE_COMM_SECS) return 1;
+    if (p->last_seen != 0 &&
+        (now - p->last_seen) <= PEER_ACTIVE_COMM_SECS) return 1;
+    return 0;
+}
+
+/* Our own public address changed: only active direct/relay peers are re-punched
+ * from both sides via SN PUNCH; idle peers are left alone. */
+static void requery_direct_peers( n2n_edge_t * eee )
+{
+    time_t now = n2n_now();
+    PEERS_LOCK(eee);
+    for (int pass = 0; pass < 2; pass++) {
+        struct peer_info *p = (pass == 0) ? eee->known_peers : eee->pending_peers;
+        for (; p != NULL; p = p->next) {
+            if (peer_is_active(p, now)) {
+                p->direct_seen = 0;
+                p->keepalive_fails = 0;
+                p->last_probe_sent = 0;
+                send_query_peer(eee, p->mac_addr);
+            }
+        }
+    }
+    eee->cached_dst_valid = 0;
+    PEERS_UNLOCK(eee);
+}
+
 static void send_query_peer( n2n_edge_t * eee, const n2n_mac_t targetMac )
 {
     uint8_t          pktbuf[N2N_PKT_BUF_SIZE];
@@ -1408,14 +1447,6 @@ static void send_register_super( n2n_edge_t * eee,
         case N2N_NAT_RESTRICTED:    reg.aflags |= N2N_AFLAGS_NAT_RESTRICTED; break;
         case N2N_NAT_PORT_RESTRICT: reg.aflags |= N2N_AFLAGS_NAT_PORT_RESTRICT; break;
         case N2N_NAT_SYMMETRIC:     reg.aflags |= N2N_AFLAGS_NAT_SYMMETRIC; break;
-        }
-
-        /* Hard-NAT punch-round re-registration (consumed on use): the sn hands
-         * off only when both edges set this bit, so plain registrations stay quiet. */
-        if ( eee->punch_round_reg )
-        {
-            reg.aflags |= N2N_AFLAGS_PUNCH_ROUND;
-            eee->punch_round_reg = 0;
         }
 
         /* One-shot manual NAT re-probe (mgmt "n"). */
@@ -1639,27 +1670,14 @@ static void send_probe_ack( n2n_edge_t * eee,
 }
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
+static int valid_lan_sock( const n2n_sock_t *s );
+void try_send_register_lan( n2n_edge_t * eee,
+                            uint8_t from_supernode,
+                            const n2n_mac_t mac,
+                            const n2n_sock_t * peer,
+                            const n2n_sock_t * local_sock );
 
-/** One punch round: PROBE+REGISTER at every usable address family of the peer
- *  (IPv6 first, then IPv4). Dual-path: a blocked family no longer starves the
- *  punch; whichever family completes the handshake first becomes the active
- *  direct path (set_peer_operational), the other stays unused. */
-static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
-{
-    int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
-    int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
-                         !is_empty_ip_address(&peer->sock6));
-    if ( we_have_ipv6 && peer_has_ipv6 ) {
-        send_probe(eee, &peer->sock6, peer->mac_addr);
-        send_register(eee, &peer->sock6);
-    }
-    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
-        send_probe(eee, &peer->sock, peer->mac_addr);
-        send_register(eee, &peer->sock);
-    }
-}
-
-/** Start hole-punch for a peer: arm the 5 rounds x 2s punch loop. */
+/** Start hole-punch for a peer: send PROBE directly, record punch start time */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
     MACSTR_TMP(mac_tmp);
@@ -1669,25 +1687,43 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     if ( peer->punch_failed ) return;           /* already gave up */
     if ( peer->punch_start_time != 0 ) return;  /* already in progress */
 
-    /* 5 rounds x 2s: punch, then re-register so the PUNCH handoff refreshes the address. */
-    int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
-                    ( peer->sock6.family == AF_INET6 &&
-                      !is_empty_ip_address(&peer->sock6) &&
-                      eee->own_ipv6.family == AF_INET6 );
-    if ( !can_punch ) return;   /* no usable route to punch */
+    int we_have_ipv4 = (eee->udp_sock != -1);
+    int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1);
+    int peer_has_ipv4 = (peer->sock.family == AF_INET);
+    int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
+                         !is_empty_ip_address(&peer->sock6));
 
-    peer->punch_start_time = n2n_now();
-    peer->punch_round = 0;
-    peer->punch_round_time = peer->punch_start_time;
-    traceEvent(TRACE_INFO, "rounds started for %s",
-               macaddr_str(mac_tmp, peer->mac_addr));
-    punch_round(eee, peer); /* round-0: punch with the known address now */
-    eee->punch_round_reg = 1; /* round re-registration refreshes the handoff */
-    send_register_super(eee, &eee->supernode, 1, 0, NULL);
-    send_query_peer(eee, peer->mac_addr);
+    /* Cross-protocol: no punch if protocols don't match */
+    if (!we_have_ipv4 && !we_have_ipv6) return;
+    if (peer_has_ipv4 && !we_have_ipv4 && !peer_has_ipv6) return;
+    if (peer_has_ipv6 && !we_have_ipv6 && !peer_has_ipv4) return;
+
+    int punched = 0;
+
+    /* Try IPv4 punch if both sides have IPv4 */
+    if ( peer_has_ipv4 && we_have_ipv4 ) {
+        send_probe(eee, &peer->sock, peer->mac_addr);
+        punched = 1;
+        traceEvent(TRACE_INFO, "IPv4 hole-punch started for %s",
+                   macaddr_str(mac_tmp, peer->mac_addr));
+    }
+
+    /* Try IPv6 punch if both sides have IPv6 */
+    if ( peer_has_ipv6 && we_have_ipv6 ) {
+        send_probe(eee, &peer->sock6, peer->mac_addr);
+        punched = 1;
+        traceEvent(TRACE_INFO, "IPv6 hole-punch started for %s",
+                   macaddr_str(mac_tmp, peer->mac_addr));
+    }
+
+    if (punched) {
+        peer->punch_start_time = n2n_now();
+        peer->last_punch_probe = peer->punch_start_time;
+    }
 }
 
-/** Drive the 5 rounds x 2s punch cadence; after a give-up retry every 40s. */
+/** Check punch timeouts in pending_peers: give up after PUNCH_TIMEOUT seconds,
+ *  but reset and retry every 40s in case NAT conditions change. */
 static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 {
     struct peer_info * scan = eee->pending_peers;
@@ -1699,9 +1735,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
              scan->lan_punch_start != 0 )
         {
             time_t lan_elapsed = now - scan->lan_punch_start;
-            
+
             /* Retransmit REGISTER every 1s for first 3s */
-            if ( lan_elapsed < 3 && (now - scan->last_seen) >= 1 )
+            if ( lan_elapsed < 3 && (now - scan->last_lan_sent) >= 1 )
             {
                 /* Use temp_local_sock if valid (dynamically selected best IP) */
                 if (scan->temp_local_sock_valid) {
@@ -1709,9 +1745,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 } else {
                     send_register(eee, &scan->sockets[1]);
                 }
-                scan->last_seen = now;
+                scan->last_lan_sent = now;
             }
-            
+
             /* LAN punch timeout: fall back to WAN punch */
             if ( lan_elapsed >= 3 )
             {
@@ -1720,36 +1756,74 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                            macaddr_str(mac_tmp, scan->mac_addr));
                 send_register(eee, &scan->sockets[0]);
                 send_register(eee, &(eee->supernode));
-                start_punch(eee, scan);
+                /* Always wake the peer through the SN as well: a local
+                 * REGISTER/PROBE alone would be a one-sided punch. */
+                if (!scan->punch_failed)
+                    send_query_peer(eee, scan->mac_addr);
             }
         }
 
-        if ( scan->punch_start_time != 0 && !scan->punch_failed )
+        if ( scan->punch_start_time != 0 &&
+             !scan->punch_failed &&
+             (now - scan->punch_start_time) > PUNCH_TIMEOUT )
         {
-            /* Punch with the latest known address; a missing PUNCH handoff never blocks. */
-            if ( (now - scan->punch_round_time) >= PUNCH_ROUND_INTERVAL )
+            scan->punch_failed = 1;
+            scan->punch_reset_time = now;
+            if (!scan->psp_logged) {
+                traceEvent(TRACE_NORMAL, "PsP (supernode relay) for %s",
+                           PEER_ID(mac_tmp, scan));
+                scan->psp_logged = 1;
+            }
+        } else if ( scan->punch_start_time != 0 &&
+                    !scan->punch_failed &&
+                    (now - scan->punch_start_time) <= 5 &&
+                    (now - scan->last_punch_probe) >= 1 )
+        {
+            /* Retransmit PROBE every 1s for first 5s */
+            int sent_probe = 0;
+            if ( scan->sock.family == AF_INET && eee->udp_sock != -1 ) {
+                send_probe(eee, &scan->sock, scan->mac_addr);
+                sent_probe = 1;
+            }
+            if ( scan->sock6.family == AF_INET6 &&
+                 !is_empty_ip_address(&scan->sock6) &&
+                 eee->own_ipv6.family == AF_INET6 &&
+                 eee->udp_sock6 != -1 ) {
+                send_probe(eee, &scan->sock6, scan->mac_addr);
+                sent_probe = 1;
+            }
+            if (sent_probe) {
+                scan->last_punch_probe = now;
+            }
+        } else if ( scan->register_retry_count > 0 && !scan->punch_failed )
+        {
+            if ( scan->register_retry_count < 3 &&
+                 (now - scan->last_register_sent) >= 1 )
             {
-                if ( scan->punch_round >= PUNCH_ROUNDS - 1 )
-                {
-                    scan->punch_failed = 1;
-                    scan->punch_reset_time = now;
-                    traceEvent(TRACE_INFO, "rounds exhausted for %s",
-                               PEER_ID(mac_tmp, scan));
+                n2n_sock_t *target_addr = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
+                if (target_addr->family != 0) {
+                    send_register(eee, target_addr);
+                    send_register(eee, &(eee->supernode));
                 }
-                else
-                {
-                    scan->punch_round++;
-                    scan->punch_round_time = now;
-                    traceEvent(TRACE_DEBUG, "round %u for %s",
-                               (unsigned)scan->punch_round + 1, PEER_ID(mac_tmp, scan));
-                    punch_round(eee, scan);
-                    eee->punch_round_reg = 1;
-                    send_register_super(eee, &eee->supernode, 1, 0, NULL);
-                    send_query_peer(eee, scan->mac_addr);
+                scan->register_retry_count++;
+                scan->last_register_sent = now;
+                traceEvent(TRACE_INFO, "REGISTER retry %u/3 for %s",
+                           scan->register_retry_count,
+                           macaddr_str(mac_tmp, scan->mac_addr));
+            }
+            else if ( scan->register_retry_count >= 3 &&
+                      (now - scan->last_register_sent) >= 1 )
+            {
+                scan->punch_failed = 1;
+                scan->punch_reset_time = now;
+                scan->register_retry_count = 0;
+                if (!scan->psp_logged) {
+                    traceEvent(TRACE_NORMAL, "REGISTER retries exhausted for %s, PsP",
+                               PEER_ID(mac_tmp, scan));
+                    scan->psp_logged = 1;
                 }
             }
-        }
-        else if ( scan->punch_start_time == 0 && !scan->punch_failed &&
+        } else if ( scan->punch_start_time == 0 && !scan->punch_failed &&
                     scan->last_seen != 0 &&
                     (now - scan->last_seen) > 1800 )
         {
@@ -1784,10 +1858,13 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
+                scan->register_retry_count = 0;
+                scan->psp_logged = 0;
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
                            PEER_ID(mac_tmp, scan),
                            scan->punch_retry_count);
-                start_punch(eee, scan);
+                /* Trigger a fresh bidirectional PUNCH via SN instead of punching alone. */
+                send_query_peer(eee, scan->mac_addr);
             }
         }
         prev = scan;
@@ -1934,8 +2011,9 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                     scan->lan_punch_done     = 0;
                     scan->keepalive_fails    = 0;
                     scan->last_probe_sent    = 0;
+                    scan->register_retry_count = 0;
+                    scan->psp_logged         = 0;
                     send_query_peer(eee, scan->mac_addr);
-                    start_punch(eee, scan);
                     /* Re-register now: otherwise relayed replies go to our old NAT address for up to 30s. */
                     eee->last_register_req = 0;
                     /* Keep scan in known_peers — relay works immediately */
@@ -2125,6 +2203,7 @@ void try_send_register( n2n_edge_t * eee,
         scan->last_seen = n2n_now();
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
+        scan->register_retry_count = 0;
 
         strncpy(scan->version, n2n_sw_version, sizeof(scan->version) - 1);
         strncpy(scan->os_name, n2n_sw_osName, sizeof(scan->os_name) - 1);
@@ -2156,6 +2235,8 @@ void try_send_register( n2n_edge_t * eee,
             scan->punch_reset_time = 0;
             scan->lan_punch_start = 0;
             scan->lan_punch_done = 0;
+            scan->register_retry_count = 0;
+            scan->psp_logged = 0;
             send_register(eee, peer);
             send_register(eee, &(eee->supernode));
             start_punch(eee, scan);
@@ -2207,6 +2288,7 @@ void try_send_register_lan( n2n_edge_t * eee,
         scan->last_seen    = n2n_now();
         scan->lan_punch_start = n2n_now();
         scan->lan_punch_done  = 0;
+        scan->last_lan_sent   = scan->lan_punch_start;
         
         /* Save temp_local_sock for LAN punch retransmissions */
         if (found) {
@@ -2229,8 +2311,11 @@ void try_send_register_lan( n2n_edge_t * eee,
         scan->sockets[1]  = *local_sock;
         scan->lan_punch_start = n2n_now();
         scan->lan_punch_done  = 0;
+        scan->last_lan_sent   = scan->lan_punch_start;
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
+        scan->register_retry_count = 0;
+        scan->psp_logged = 0;
         
         /* Save temp_local_sock for LAN punch retransmissions */
         if (found) {
@@ -2601,12 +2686,13 @@ static int nat_refresh_rebuild( n2n_edge_t * eee )
         eee->nat_revert_at = 0;
         eee->nat_refresh_start = 0;
         /* Try to bring the main socket back before giving up. */
-        if (eee->local_port != 0)
-            setup_sockets(eee, (int)eee->local_port);
-        else
-            setup_sockets(eee, 0);
+        if ((eee->local_port != 0
+                 ? setup_sockets(eee, (int)eee->local_port)
+                 : setup_sockets(eee, 0)) == 0)
+            refresh_local_sock( eee );
         return -1;
     }
+    refresh_local_sock( eee );
     if ( eee->supernode.family != 0 )
     {
         eee->nat_reprobe = 1; /* one-shot, consumed by send_register_super */
@@ -2615,13 +2701,6 @@ static int nat_refresh_rebuild( n2n_edge_t * eee )
     eee->nat_refresh_start = n2n_now();
     eee->nat_revert_at = n2n_now() + 15;
     return 0;
-}
-
-static int nat_addr_private( const uint8_t * a ) /* network-order IPv4 */
-{
-    return ( a[0] == 10 ) ||
-           ( a[0] == 172 && a[1] >= 16 && a[1] <= 31 ) ||
-           ( a[0] == 192 && a[1] == 168 );
 }
 
 static void nat_classify( n2n_edge_t * eee )
@@ -2638,9 +2717,9 @@ static void nat_classify( n2n_edge_t * eee )
         return; /* nothing observed yet */
 
     pub1 = ( eee->nat_seen_sn1.family == AF_INET &&
-             !nat_addr_private( eee->nat_seen_sn1.addr.v4 ) );
+             !ipv4_is_nonpublic( eee->nat_seen_sn1.addr.v4 ) );
     pub2 = ( eee->nat_seen_sn2.family == AF_INET &&
-             !nat_addr_private( eee->nat_seen_sn2.addr.v4 ) );
+             !ipv4_is_nonpublic( eee->nat_seen_sn2.addr.v4 ) );
 
     /* Within-IP port reuse is the reliable NAT3/NAT4 arbiter (NAT3 reuses, NAT4 churns). */
     int reuse2 = ( eee->nat_seen_sn2.family == AF_INET &&
@@ -2743,7 +2822,7 @@ static void nat_note_helper_port( n2n_edge_t * eee )
  * sn never crosses the NAT); the random helper port is matched by IP. */
 static void handle_nat_bounce( n2n_edge_t * eee, const n2n_sock_t * sender )
 {
-    if ( sender->family != AF_INET || nat_addr_private( sender->addr.v4 ) )
+    if ( sender->family != AF_INET || ipv4_is_nonpublic( sender->addr.v4 ) )
         return;
 
     if ( ( eee->supernode.family != AF_INET ||
@@ -2761,7 +2840,7 @@ static void handle_nat_bounce( n2n_edge_t * eee, const n2n_sock_t * sender )
  * port-restricted (weak evidence, never an upgrade). Public sources only. */
 static void handle_nat_fc( n2n_edge_t * eee, const n2n_sock_t * sender )
 {
-    if ( sender->family != AF_INET || nat_addr_private( sender->addr.v4 ) )
+    if ( sender->family != AF_INET || ipv4_is_nonpublic( sender->addr.v4 ) )
         return;
     if ( eee->sn_query.family != AF_INET ||
          memcmp( sender->addr.v4, eee->sn_query.addr.v4, IPV4_SIZE ) != 0 )
@@ -2851,6 +2930,7 @@ static void nat_autorecover( n2n_edge_t * eee )
         traceEvent(TRACE_ERROR, "NAT autorecover: rebinding the local port failed");
         return;
     }
+    refresh_local_sock( eee );
 
     /* Re-register at once so the SN (and through it every peer) learns the new
      * endpoint instead of the abandoned one. */
@@ -3857,21 +3937,28 @@ static int handle_PACKET( n2n_edge_t * eee,
                     }
                 }
             } else if (!from_supernode && !from_relay) {
-                scan->direct_seen = now;
-                scan->last_probe_sent = 0;
-                scan->keepalive_fails = 0;
-                
                 int peer_uses_ipv4 = (scan->sock.family == AF_INET);
                 int peer_uses_ipv6 = (scan->sock6.family == AF_INET6);
                 int packet_is_ipv4 = (orig_sender->family == AF_INET);
-                
+
                 if ((peer_uses_ipv4 && packet_is_ipv4) || (peer_uses_ipv6 && !packet_is_ipv4)) {
                     n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
                     if (0 != sock_equal(expected_sock, orig_sender)) {
-                        update_peer_address(eee, from_supernode, pkt->srcMac, orig_sender, now);
-                        send_register(eee, orig_sender);
-                        send_register(eee, &(eee->supernode));
+                        if (valid_lan_sock(expected_sock) && !valid_lan_sock(orig_sender)) {
+                            /* Active LAN path must not be overwritten by a public-track packet. */
+                            scan->last_seen = now;
+                        } else {
+                            scan->direct_seen = now;
+                            scan->last_probe_sent = 0;
+                            scan->keepalive_fails = 0;
+                            update_peer_address(eee, from_supernode, pkt->srcMac, orig_sender, now);
+                            send_register(eee, orig_sender);
+                            send_register(eee, &(eee->supernode));
+                        }
                     } else {
+                        scan->direct_seen = now;
+                        scan->last_probe_sent = 0;
+                        scan->keepalive_fails = 0;
                         scan->last_seen = now;
                     }
                 } else {
@@ -4569,84 +4656,72 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
            (struct sockaddr*) &sender_sock, i);
 }
 
-/** Attempt LAN / IPv4 direct registration for a peer described by a PEER_INFO:
- *  the shared LAN/IPv4 flow, with \p ipv6_candidate tried in parallel when a
- *  valid one exists (edge-reported, IPv4-only supernode). Must be called with
- *  PEERS_LOCK held. */
-static void try_peer_lan_ipv4( n2n_edge_t * eee,
-                               uint16_t aflags,
-                               const n2n_sock_t * pub_sock,
-                               const n2n_sock_t * lan_sock,
-                               struct peer_info * pending,
-                               const n2n_sock_t * ipv6_candidate )
+static int valid_lan_sock(const n2n_sock_t *s)
 {
-    int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
-                    eee->my_public_sock.family == AF_INET &&
-                    pub_sock->family == AF_INET &&
-                    memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
-    pending->p2p_is_lan = same_lan ? 1 : 0;
-
-    if (same_lan) {
-        n2n_sock_t lan = *lan_sock;
-        n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
-        traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                   sock_to_cstr(lanbuf, &lan));
-        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
-    } else {
-        try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
-            n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
-            send_register(eee, &lan);
-        }
-    }
-
-    /* Reported IPv6 as a parallel candidate only (never replaces LAN/IPv4). */
-    if (ipv6_candidate && ipv6_candidate->family == AF_INET6 && eee->udp_sock6 != -1)
-        try_send_register(eee, 1, pending->mac_addr, ipv6_candidate);
+    return s && s->family == AF_INET && s->port != 0 &&
+           s->addr.v4[0] != 127 && ipv4_is_nonpublic(s->addr.v4);
 }
 
-/** Stop any running punch and start a brand-new complete punch against a
- *  peer's freshly-learned address. LAN-first via try_peer_lan_ipv4; WAN punch
- *  follows on LAN timeout. No-op in WS mode. Must be called with PEERS_LOCK held. */
-static void restart_punch_for_peer( n2n_edge_t * eee,
-                                    struct peer_info * pending,
-                                    uint16_t aflags,
-                                    const n2n_sock_t * pub_sock,
-                                    const n2n_sock_t * lan_sock )
+static int active_addr_matches(const struct peer_info *p, const n2n_sock_t *s)
 {
-    if ( eee->use_ws )
-        return;
+    if (!p || !s) return 0;
+    if (p->sock.family == AF_INET && s->family == AF_INET &&
+        sock_equal(&p->sock, s) == 0)
+        return 1;
+    if (p->sock6.family == AF_INET6 && s->family == AF_INET6 &&
+        sock_equal(&p->sock6, s) == 0)
+        return 1;
+    return 0;
+}
 
-    pending->punch_failed = 0;
-    pending->punch_start_time = 0;
-    pending->punch_retry_count = 0;
-    pending->punch_reset_time = 0;
-    pending->punch_round = 0;
-    pending->punch_round_time = 0;
-    pending->lan_punch_start = 0;
-    pending->lan_punch_done = 0;
-    /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
-    pending->num_sockets = 1;
+/* Learn a real direct sender endpoint (PROBE/PROBE_ACK) for a known peer.
+ * Returns 1 when any active/public/LAN endpoint changed. */
+static int peer_update_from_sender(struct peer_info *p, const n2n_sock_t *sender)
+{
+    int changed = 0;
+    if (!p || !sender || sender->family == 0)
+        return 0;
 
-    if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-         eee->sn_ipv6_support )
-    {
-        /* Dual-stack supernode: sock6 came from a real IPv6 registration. */
-        try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
+    if (valid_lan_sock(sender)) {
+        if (p->sock.family == AF_INET && valid_lan_sock(&p->sock)) {
+            if (sock_equal(&p->sock, sender) != 0) {
+                p->sock = *sender;
+                p->sockets[1] = *sender;
+                p->num_sockets = 2;
+                changed = 1;
+            }
+        } else {
+            if (p->sock.family == AF_INET && !valid_lan_sock(&p->sock))
+                p->sockets[0] = p->sock;
+            p->sock = *sender;
+            p->sockets[1] = *sender;
+            p->num_sockets = 2;
+            changed = 1;
+        }
+    } else if (sender->family == AF_INET) {
+        if (p->sock.family == AF_INET && !valid_lan_sock(&p->sock)) {
+            if (sock_equal(&p->sock, sender) != 0) {
+                p->sock = *sender;
+                p->sockets[0] = *sender;
+                changed = 1;
+            }
+        } else if (p->sockets[0].family != AF_INET ||
+                   sock_equal(&p->sockets[0], sender) != 0) {
+            p->sockets[0] = *sender;
+            changed = 1;
+        }
+    } else if (sender->family == AF_INET6) {
+        if (p->sock6.family != AF_INET6 ||
+            sock_equal(&p->sock6, sender) != 0) {
+            p->sock6 = *sender;
+            changed = 1;
+        }
     }
-    else if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 )
-    {
-        /* IPv4-only supernode: sock6 is edge-reported; IPv6 stays a parallel candidate only. */
-        try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, &pending->sock6 );
+    if (changed) {
+        p->last_probe_sent = 0;
+        p->keepalive_fails = 0;
     }
-    else
-    {
-        /* No IPv6 candidate: unchanged LAN/IPv4 direct flow. */
-        try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, NULL );
-    }
+    return changed;
 }
 
 /* Send a gratuitous ARP probe to a peer's assigned IP (gaming mode). */
@@ -4973,14 +5048,6 @@ process_n2n_packet:
 
             decode_REGISTER( &reg, &cmn, udp_buf, &rem, &idx );
 
-            if ( reg.sock.family &&
-                 eee->my_public_sock.family == AF_INET &&
-                 sender.family == AF_INET &&
-                 memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
-            {
-                orig_sender = &(reg.sock);
-            }
-
             traceEvent(TRACE_INFO, "Rx REGISTER src=%s dst=%s from peer %s (%s)",
                        macaddr_str( mac_buf1, reg.srcMac ),
                        macaddr_str( mac_buf2, reg.dstMac ),
@@ -5022,17 +5089,15 @@ process_n2n_packet:
                 }
                 struct peer_info *scan = find_peer_by_mac(eee->known_peers, reg.srcMac);
                 if (NULL == scan) {
-                    if ( reg.sock.family != 0 && reg.sock.port != 0 &&
+                    if ( valid_lan_sock(&reg.sock) &&
                          eee->local_sock_ena &&
                          eee->my_public_sock.family == AF_INET &&
                          sender.family == AF_INET &&
                          memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
                     {
-                        n2n_sock_t lan_sock = reg.sock;
-                        lan_sock.port = orig_sender->port;
                         traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
-                                   sock_to_cstr(sockbuf1, &lan_sock));
-                        try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &lan_sock);
+                                   sock_to_cstr(sockbuf1, &reg.sock));
+                        try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &reg.sock);
                     } else {
                         try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
                     }
@@ -5042,13 +5107,29 @@ process_n2n_packet:
                     if ((peer_uses_ipv4 && register_is_ipv4) || (!peer_uses_ipv4 && !register_is_ipv4)) {
                         n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
                         if (sock_equal(expected_sock, orig_sender) != 0) {
-                            *expected_sock = *orig_sender;
-                            scan->sockets[0] = *orig_sender;
-                            scan->last_seen = n2n_now();
-                            send_register(eee, orig_sender);
+                            if (scan->direct_seen != 0 &&
+                                valid_lan_sock(expected_sock) && !valid_lan_sock(orig_sender)) {
+                                /* Active LAN path must not be overwritten by a public-track REGISTER. */
+                                scan->last_seen = n2n_now();
+                            } else {
+                                *expected_sock = *orig_sender;
+                                if (!valid_lan_sock(orig_sender)) {
+                                    scan->sockets[0] = *orig_sender;
+                                }
+                                scan->last_seen = n2n_now();
+                                send_register(eee, orig_sender);
+                            }
                         } else {
                             scan->last_seen = n2n_now();
                         }
+                    }
+                    if (valid_lan_sock(&reg.sock) &&
+                        !(orig_sender->family == AF_INET &&
+                          memcmp(orig_sender->addr.v4, reg.sock.addr.v4, IPV4_SIZE) == 0)) {
+                        scan->sockets[1] = reg.sock;
+                        scan->num_sockets = 2;
+                    } else if (scan->num_sockets > 1) {
+                        scan->num_sockets = 1;
                     }
                     /* Update version/os_name from REGISTER */
                     if (reg.version[0] != '\0') {
@@ -5131,6 +5212,10 @@ process_n2n_packet:
                 } else {
                     if (sender.family == AF_INET6) {
                         pscan->sock6 = sender;
+                    } else if (valid_lan_sock(&sender) && pscan->sock.family == AF_INET) {
+                        /* LAN PROBE: keep the public endpoint in sock; record LAN candidate separately. */
+                        pscan->sockets[1] = sender;
+                        pscan->num_sockets = 2;
                     } else {
                         pscan->sock = sender;
                     }
@@ -5138,7 +5223,16 @@ process_n2n_packet:
                 }
             } else {
                 known->last_seen = now;
-                known->direct_seen = now;
+                int changed = peer_update_from_sender(known, &sender);
+                if (changed) {
+                    eee->cached_dst_valid = 0;
+                    /* Peer's direct address changed mid-keepalive: immediately
+                     * re-handshake toward the new endpoint on both sides. */
+                    send_register(eee, &sender);
+                    send_probe(eee, &sender, probe.srcMac);
+                }
+                if (active_addr_matches(known, &sender))
+                    known->direct_seen = now;
             }
             PEERS_UNLOCK(eee);
         }
@@ -5155,9 +5249,17 @@ process_n2n_packet:
             struct peer_info *kp = find_peer_by_mac(eee->known_peers, ack.dstMac);
             if (kp) {
                 kp->last_seen = now;
-                kp->direct_seen = now;
-                kp->last_probe_sent = 0;
-                kp->keepalive_fails = 0;
+                int changed = peer_update_from_sender(kp, &sender);
+                if (changed) {
+                    eee->cached_dst_valid = 0;
+                    send_register(eee, &sender);
+                    send_probe(eee, &sender, ack.dstMac);
+                }
+                if (active_addr_matches(kp, &sender)) {
+                    kp->direct_seen = now;
+                    kp->last_probe_sent = 0;
+                    kp->keepalive_fails = 0;
+                }
             }
             struct peer_info * scan = find_peer_by_mac(eee->pending_peers, ack.dstMac);
             if ( scan && !scan->punch_failed ) {
@@ -5165,7 +5267,9 @@ process_n2n_packet:
                 if (target_addr->family != 0) {
                     send_register(eee, target_addr);
                     send_register(eee, &(eee->supernode));
-                    traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s",
+                    scan->register_retry_count = 1;
+                    scan->last_register_sent = now;
+                    traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s (attempt 1/3)",
                                macaddr_str(mac_buf1, ack.dstMac));
                 }
             }
@@ -5223,20 +5327,7 @@ process_n2n_packet:
                            do_punch ? " [PUNCH]" : "");
             }
 
-            /* If peer is in same LAN as supernode, replace its private IP
-             * with supernode's public IP (keeping peer's port). */
-            if ((pi.aflags & N2N_AFLAGS_SAME_LAN_AS_SN) && eee->supernode.family != 0) {
-                if (pi.sockets[0].family == AF_INET) {
-                    if (eee->supernode.family == AF_INET) {
-                        memcpy(pi.sockets[0].addr.v4, eee->supernode.addr.v4, IPV4_SIZE);
-                    } else if (eee->supernode_alt.family == AF_INET) {
-                        memcpy(pi.sockets[0].addr.v4, eee->supernode_alt.addr.v4, IPV4_SIZE);
-                    }
-                    traceEvent(TRACE_INFO, "SAME_LAN_AS_SN: replaced IPv4 with SN IP %s",
-                               sock_to_cstr(sockbuf1, &pi.sockets[0]));
-                }
-            }
-
+            time_t now_ts = n2n_now();
             PEERS_LOCK(eee);
             struct peer_info *known = find_peer_by_mac(eee->known_peers, pi.mac);
             struct peer_info *pending = find_peer_by_mac(eee->pending_peers, pi.mac);
@@ -5254,34 +5345,62 @@ process_n2n_packet:
 
             if (!do_punch) {
                 int addr_changed = 0;
-                int was_communicating = 0;
                 if (known) {
                     /* During "f" sync: preserve existing P2P, skip address change detection */
                     if (eee->peer_sync_active && known->direct_seen != 0) {
                         PEERS_UNLOCK(eee);
                         return 1;
                     }
-                    /* Only a same-family address difference counts as a change. */
-                    if (pi.sockets[0].family == AF_INET) {
-                        if (known->sock.family == AF_INET &&
-                            sock_equal(&known->sock, &pi.sockets[0]) != 0) {
+                    /* Address change only matters for active direct/relay pairs. */
+                    if (peer_is_active(known, now_ts)) {
+                        const n2n_sock_t *old_pub4 = NULL;
+                        if (known->sock.family == AF_INET && !valid_lan_sock(&known->sock))
+                            old_pub4 = &known->sock;
+                        else if (known->sockets[0].family == AF_INET &&
+                                 !valid_lan_sock(&known->sockets[0]))
+                            old_pub4 = &known->sockets[0];
+                        if (pi.sockets[0].family == AF_INET && old_pub4 != NULL &&
+                            sock_equal(old_pub4, &pi.sockets[0]) != 0) {
                             addr_changed = 1;
                             eee->cached_dst_valid = 0;
                         }
-                    }
-                    if (!addr_changed && pi.sock6.family == AF_INET6) {
-                        if (known->sock6.family == AF_INET6 &&
+                        /* Only an active IPv6 mismatch counts; IPv6 metadata updates
+                         * while the active path is IPv4 must not break the direct path. */
+                        if (!addr_changed && pi.sock6.family == AF_INET6 &&
+                            known->sock.family != AF_INET &&
+                            known->sock6.family == AF_INET6 &&
                             sock_equal(&known->sock6, &pi.sock6) != 0) {
+                            addr_changed = 1;
+                            eee->cached_dst_valid = 0;
+                        }
+                        /* An active LAN address disappearing/changing also counts. */
+                        if (!addr_changed && valid_lan_sock(&known->sock) &&
+                            (pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                            valid_lan_sock(&pi.sockets[1]) &&
+                            sock_equal(&known->sock, &pi.sockets[1]) != 0) {
                             addr_changed = 1;
                             eee->cached_dst_valid = 0;
                         }
                     }
 
                     if (!addr_changed) {
+                        if (pi.sockets[0].family == AF_INET) {
+                            known->sockets[0] = pi.sockets[0];
+                            /* Idle known peer: keep its public endpoint fresh without punching. */
+                            if (!addr_changed && known->sock.family == AF_INET &&
+                                !valid_lan_sock(&known->sock))
+                                known->sock = pi.sockets[0];
+                        }
+                        if (!addr_changed && pi.sock6.family == AF_INET6 &&
+                            known->sock.family != AF_INET &&
+                            known->sock6.family == AF_INET6)
+                            known->sock6 = pi.sock6;
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                            pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                            valid_lan_sock(&pi.sockets[1])) {
                             known->sockets[1] = pi.sockets[1];
                             known->num_sockets = 2;
+                        } else if (known->num_sockets > 1) {
+                            known->num_sockets = 1;
                         }
                         if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
                             known->sock6 = pi.sock6;
@@ -5310,9 +5429,6 @@ process_n2n_packet:
                     }
                 }
                 if (pending) {
-                    /* Communicating = direct link or heard recently; only its address change restarts the punch. */
-                    was_communicating = (pending->direct_seen != 0 ||
-                                         (now - pending->last_seen) <= PUNCH_ACTIVE_WINDOW);
                     if (!addr_changed) {
                         /* Peer already in pending: detect a change against its current address too. */
                         if (pi.sockets[0].family == AF_INET) {
@@ -5335,9 +5451,11 @@ process_n2n_packet:
                         pending->sockets[0] = pi.sockets[0];
                     }
                     if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                        pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                        valid_lan_sock(&pi.sockets[1])) {
                         pending->sockets[1] = pi.sockets[1];
                         pending->num_sockets = 2;
+                    } else {
+                        pending->num_sockets = 1;
                     }
                     if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
                         pending->sock6 = pi.sock6;
@@ -5349,10 +5467,11 @@ process_n2n_packet:
                         if (nt) pending->nat_type = nt;
                     }
                     /* Do not refresh last_seen: SN metadata is not peer traffic. */
-                    if (addr_changed && was_communicating)
-                        restart_punch_for_peer(eee, pending, pi.aflags,
-                                               &pi.sockets[0], &pi.sockets[1]);
+                    int requery_active = addr_changed && peer_is_active(pending, now_ts);
                     PEERS_UNLOCK(eee);
+                    /* Only active direct/relay peers are re-punched. */
+                    if (requery_active)
+                        send_query_peer(eee, pi.mac);
                     if (eee->enable_gaming_mode && pi.assigned_ip != 0)
                         send_gaming_arp_probe(eee, pi.assigned_ip);
                     return 1;
@@ -5364,7 +5483,7 @@ process_n2n_packet:
                 pending->sockets[0] = pi.sockets[0];
                 pending->num_sockets = 1;
                 if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                    valid_lan_sock(&pi.sockets[1])) {
                     pending->sockets[1] = pi.sockets[1];
                     pending->num_sockets = 2;
                 }
@@ -5384,13 +5503,6 @@ process_n2n_packet:
             }
 
             if (known) {
-                /* Skip punch handover for a live direct peer. */
-                if (known->direct_seen != 0 &&
-                    (n2n_now() - known->direct_seen) < PUNCH_DIRECT_ALIVE_SECS) {
-                    PEERS_UNLOCK(eee);
-                    return 1;
-                }
-
                 struct peer_info *prev = NULL, *scan = eee->known_peers;
                 while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
                     prev = scan; scan = scan->next;
@@ -5411,16 +5523,11 @@ process_n2n_packet:
                 peer_list_add(&eee->pending_peers, pending);
             }
 
-            /* Snapshot pre-refresh addresses: a genuinely new PUNCH address restarts
-             * the punch; a same-address per-round handoff must not. */
-            n2n_sock_t prev_sock  = pending->sock;
-            n2n_sock_t prev_sock6 = pending->sock6;
-
-            if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
-            else pending->sock = pi.sockets[0];
+            if (pi.sockets[0].family == AF_INET) pending->sock = pi.sockets[0];
+            else if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
             pending->sockets[0] = pi.sockets[0];
             if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                valid_lan_sock(&pi.sockets[1])) {
                 pending->sockets[1] = pi.sockets[1];
                 pending->num_sockets = 2;
             } else {
@@ -5436,24 +5543,39 @@ process_n2n_packet:
                 if (nt) pending->nat_type = nt;
             }
             pending->last_seen = n2n_now();
+            pending->punch_start_time = 0;
+            pending->punch_failed = 0;
+            pending->register_retry_count = 0;
+            pending->psp_logged = 0;
 
-            int addr_changed =
-                ( prev_sock.family  != pending->sock.family  ||
-                  sock_equal( &prev_sock,  &pending->sock  ) != 0 ) ||
-                ( prev_sock6.family != pending->sock6.family ||
-                  sock_equal( &prev_sock6, &pending->sock6 ) != 0 );
+            int lan_ok = (pending->num_sockets >= 2 &&
+                          valid_lan_sock(&pending->sockets[1]));
+            int same_lan = lan_ok &&
+                           pending->sock.family == AF_INET &&
+                           eee->my_public_sock.family == AF_INET &&
+                           memcmp(eee->my_public_sock.addr.v4,
+                                  pending->sock.addr.v4, IPV4_SIZE) == 0;
+            pending->p2p_is_lan = same_lan ? 1 : 0;
 
-            /* Same-address handoff must NOT restart the punch: that would
-             * re-arm rounds endlessly (direct link / QUERY-PUNCH loop / retry chain). */
-            int direct_alive = ( pending->direct_seen != 0 &&
-                                 ( n2n_now() - pending->direct_seen ) < PUNCH_DIRECT_ALIVE_SECS );
-            int punch_running = ( pending->punch_start_time != 0 ||
-                                  pending->lan_punch_start != 0 );
-            if ( addr_changed ||
-                 ( !punch_running && !direct_alive ) )
-            {
-                restart_punch_for_peer( eee, pending, pi.aflags,
-                                        &pi.sockets[0], &pi.sockets[1] );
+            /* LAN track: independent of WAN, retried every 1s for 3s. */
+            if (lan_ok) {
+                n2n_sock_str_t lanbuf;
+                traceEvent(TRACE_INFO, "LAN direct track: %s",
+                           sock_to_cstr(lanbuf, &pending->sockets[1]));
+                try_send_register_lan(eee, 1, pi.mac,
+                                      &pending->sockets[0], &pending->sockets[1]);
+            }
+
+            /* WAN/IPv6 track: starts immediately and runs in parallel with LAN.
+             * Always send an explicit REGISTER too (try_send_register only
+             * probes when the pending entry already exists), so both sides
+             * open their NAT mapping and confirm each other at the same time. */
+            if (pending->sock.family == AF_INET) {
+                try_send_register(eee, 1, pi.mac, &pending->sock);
+                send_register(eee, &pending->sock);
+            } else if (pending->sock6.family == AF_INET6) {
+                try_send_register(eee, 1, pi.mac, &pending->sock6);
+                send_register(eee, &pending->sock6);
             }
 
             PEERS_UNLOCK(eee);
@@ -5829,6 +5951,10 @@ process_n2n_packet:
                                 traceEvent(ip_changed ? TRACE_NORMAL : TRACE_INFO,
                                            "Our public address changed to %s",
                                            sock_to_cstr(sockbuf1, &eee->my_public_sock));
+                                /* Immediately trigger bilateral re-punch for all active direct peers
+                                 * (only for our current supernode's observation, not NAT-probe echoes). */
+                                if (sock_equal(&sender, &eee->supernode) == 0)
+                                    requery_direct_peers(eee);
 
                                 if (eee->nat_suppress_remap) {
                                     /* Fixed-port restore: keep the verdict from the random mapping */
@@ -7408,7 +7534,7 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
     traceEvent(TRACE_NORMAL, "Edge started");
 
     setup_upnp(&eee, local_port);
-    set_localip(&eee);
+    refresh_local_sock(&eee);
 
     /* WS mode: establish WebSocket connection to supernode (TCP same port) */
     if (eee.use_ws) {
@@ -7583,6 +7709,7 @@ static int run_loop(n2n_edge_t * eee )
                         else {
                             traceEvent(TRACE_NORMAL, "NAT refresh: local port restored to %u",
                                        (unsigned int)eee->local_port);
+                            refresh_local_sock( eee );
                             /* Re-register so the SN (and every peer, via the
                              * address-change community push) switches to the
                              * restored fixed-port endpoint. */

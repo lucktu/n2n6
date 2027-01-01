@@ -1099,15 +1099,6 @@ static void purge_expired_community_stats(n2n_sn_t *sss, time_t *p_last_purge, t
     }
 }
 
-static int is_private_ipv4(const uint8_t addr[IPV4_SIZE])
-{
-    if (addr[0] == 10) return 1;
-    if (addr[0] == 172 && (addr[1] & 0xF0) == 16) return 1;
-    if (addr[0] == 192 && addr[1] == 168) return 1;
-    if (addr[0] == 127) return 1;
-    return 0;
-}
-
 /* Find a live promoted entry (mac + community, not expired).
  * Expired slots are lazily cleared on the way. */
 static struct promoted_peer * find_promoted( n2n_sn_t *sss,
@@ -1465,6 +1456,36 @@ static uint16_t reg_lifetime( n2n_sn_t * sss )
 }
 
 
+static int sn_lan_sock_valid( const n2n_sock_t * lan, const n2n_sock_t * sender_sock )
+{
+    if (!lan || lan->family != AF_INET || lan->port == 0)
+        return 0;
+    if (lan->addr.v4[0] == 127 || !ipv4_is_nonpublic(lan->addr.v4))
+        return 0;
+    if (sender_sock && sender_sock->family == AF_INET &&
+        memcmp(lan->addr.v4, sender_sock->addr.v4, IPV4_SIZE) == 0)
+        return 0;
+    return 1;
+}
+
+static void sn_refresh_same_lan( struct peer_info * scan, const n2n_sock_t * local_sock, uint8_t local_sock_ena )
+{
+    scan->same_lan_as_sn = 0;
+    if (local_sock_ena && local_sock &&
+        scan->sock.family == AF_INET && local_sock->family == AF_INET &&
+        memcmp(scan->sock.addr.v4, local_sock->addr.v4, IPV4_SIZE) == 0 &&
+        ipv4_is_nonpublic(scan->sock.addr.v4))
+        scan->same_lan_as_sn = 1;
+}
+
+static void sn_append_lan_socket( struct peer_info * scan, const n2n_sock_t * local_sock,
+                                  uint8_t local_sock_ena, const n2n_sock_t * sender_sock )
+{
+    if (local_sock_ena && local_sock && scan->num_sockets < 2 &&
+        sn_lan_sock_valid(local_sock, sender_sock))
+        scan->sockets[scan->num_sockets++] = *local_sock;
+}
+
 /** Update the edge table with the details of the edge which contacted the
  *  supernode. */
 static int update_edge( n2n_sn_t * sss,
@@ -1629,15 +1650,8 @@ static int update_edge( n2n_sn_t * sss,
         if (scan->sock6.family != AF_INET6 && report_ipv6 && report_ipv6->family == AF_INET6)
             memcpy(&(scan->sock6), report_ipv6, sizeof(n2n_sock_t));
 
-        /* Check if edge is in same LAN as supernode:
-         * local_sock IP == sender_sock IP and both are private */
-        if (local_sock_ena && local_sock &&
-            sender_sock->family == AF_INET && local_sock->family == AF_INET &&
-            memcmp(sender_sock->addr.v4, local_sock->addr.v4, IPV4_SIZE) == 0 &&
-            is_private_ipv4(sender_sock->addr.v4))
-        {
-            scan->same_lan_as_sn = 1;
-        }
+        /* Check if edge is in same LAN as supernode */
+        sn_refresh_same_lan(scan, local_sock, local_sock_ena);
 
         if (version) {
             strncpy(scan->version, version, sizeof(scan->version) - 1);
@@ -1667,9 +1681,7 @@ static int update_edge( n2n_sn_t * sss,
         } else if (scan->sock6.family == AF_INET6) {
             scan->sockets[scan->num_sockets++] = scan->sock6;
         }
-        if (local_sock_ena && local_sock) {
-            scan->sockets[scan->num_sockets++] = *local_sock;
-        }
+        sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
 
         {
             struct in_addr vip_addr;
@@ -1766,30 +1778,27 @@ static int update_edge( n2n_sn_t * sss,
                     scan->num_sockets = 0;
                     if (scan->sock.family == AF_INET) {
                         scan->sockets[scan->num_sockets++] = scan->sock;
-                    }
-                    if (scan->sock6.family == AF_INET6) {
+                    } else if (scan->sock6.family == AF_INET6) {
                         scan->sockets[scan->num_sockets++] = scan->sock6;
                     }
-                    if (local_sock_ena && local_sock) {
-                        scan->sockets[scan->num_sockets++] = *local_sock;
-                    }
+                    sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
+                    sn_refresh_same_lan(scan, local_sock, local_sock_ena);
                     scan->last_seen = now;
-                    return had_sock6 ? 0 : 1;
+                    (void)had_sock6;
+                    return 3; /* alt-family address changed: push fresh endpoint to community */
                 }
                 /* IPv4 alt: primary was IPv6 */
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
                 scan->num_sockets = 0;
                 if (scan->sock.family == AF_INET) {
                     scan->sockets[scan->num_sockets++] = scan->sock;
-                }
-                if (scan->sock6.family == AF_INET6) {
+                } else if (scan->sock6.family == AF_INET6) {
                     scan->sockets[scan->num_sockets++] = scan->sock6;
                 }
-                if (local_sock_ena && local_sock) {
-                    scan->sockets[scan->num_sockets++] = *local_sock;
-                }
+                sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
+                sn_refresh_same_lan(scan, local_sock, local_sock_ena);
                 scan->last_seen = now;
-                return 1;
+                return 3; /* alt-family address changed: push fresh endpoint to community */
             }
 
             memcpy(scan->community_name, community, sizeof(n2n_community_t) );
@@ -1809,13 +1818,7 @@ static int update_edge( n2n_sn_t * sss,
             }
 
             /* Check if edge is in same LAN as supernode */
-            if (local_sock_ena && local_sock &&
-                sender_sock->family == AF_INET && local_sock->family == AF_INET &&
-                memcmp(sender_sock->addr.v4, local_sock->addr.v4, IPV4_SIZE) == 0 &&
-                is_private_ipv4(sender_sock->addr.v4))
-            {
-                scan->same_lan_as_sn = 1;
-            }
+            sn_refresh_same_lan(scan, local_sock, local_sock_ena);
 
             traceEvent( TRACE_INFO, "update_edge updated   %s ==> %s",
                         macaddr_str( mac_buf, edgeMac ),
@@ -1831,9 +1834,7 @@ static int update_edge( n2n_sn_t * sss,
             } else if (scan->sock6.family == AF_INET6) {
                 scan->sockets[scan->num_sockets++] = scan->sock6;
             }
-            if (local_sock_ena && local_sock) {
-                scan->sockets[scan->num_sockets++] = *local_sock;
-            }
+            sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
 
             scan->last_seen = now;
             return 3;  /* known edge whose address changed: the community must
@@ -1841,6 +1842,27 @@ static int update_edge( n2n_sn_t * sss,
         }
         else
         {
+            n2n_sock_t old_lan;
+            int had_lan = (scan->num_sockets > 1) ? 1 : 0;
+            memset(&old_lan, 0, sizeof(old_lan));
+            if (had_lan)
+                old_lan = scan->sockets[1];
+
+            scan->num_sockets = 0;
+            if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
+                scan->sockets[scan->num_sockets++] = scan->sock6;
+            } else if (scan->sock.family == AF_INET) {
+                scan->sockets[scan->num_sockets++] = scan->sock;
+            } else if (scan->sock6.family == AF_INET6) {
+                scan->sockets[scan->num_sockets++] = scan->sock6;
+            }
+            sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
+            sn_refresh_same_lan(scan, local_sock, local_sock_ena);
+            if ((had_lan != (scan->num_sockets > 1 ? 1 : 0)) ||
+                (had_lan && scan->num_sockets > 1 &&
+                 sock_equal(&old_lan, &scan->sockets[1]) != 0))
+                nat_changed = 1;
+
             traceEvent( TRACE_DEBUG, "update_edge unchanged %s ==> %s",
                         macaddr_str( mac_buf, edgeMac ),
                         sock_to_cstr( sockbuf, sender_sock ) );
@@ -1849,7 +1871,7 @@ static int update_edge( n2n_sn_t * sss,
     }
 
     scan->last_seen = now;
-    return nat_changed ? 2 : 0;  /* 2 = unchanged address but NAT type changed:
+    return nat_changed ? 2 : 0;  /* 2 = unchanged address but NAT type or LAN candidate changed:
                                     peers need a fresh PEER_INFO push;
                                     3 = known edge, address changed (see above) */
 }
@@ -2681,7 +2703,7 @@ static void handle_fc_probe_request( n2n_sn_t *sss,
     target.family = AF_INET;
     memcpy( target.addr.v4, udp_buf + 10, IPV4_SIZE );
     target.port = ( (uint16_t)udp_buf[14] << 8 ) | udp_buf[15];
-    if ( is_private_ipv4( target.addr.v4 ) )
+    if ( ipv4_is_nonpublic( target.addr.v4 ) )
         return; /* probes only cross a NAT; never send to private addresses */
 
     /* #1 now; #2/#3 staggered so a re-mapped edge's ACK (re-arming its
@@ -2819,8 +2841,7 @@ static void push_nat_to_community( n2n_sn_t *sss,
     else if (changed->sock6.family == AF_INET6)
         pi.sockets[0] = changed->sock6;
     if (changed->num_sockets > 1 &&
-        changed->sockets[1].family != 0 &&
-        changed->sockets[1].port != 0)
+        sn_lan_sock_valid(&changed->sockets[1], NULL))
     {
         pi.aflags = N2N_AFLAGS_LOCAL_SOCKET;
         pi.sockets[1] = changed->sockets[1];
@@ -2859,8 +2880,14 @@ static void push_nat_to_community( n2n_sn_t *sss,
                                (changed->last_fwd_time != 0 &&
                                 (now - changed->last_fwd_time) < SN_FWD_PUNCH_ACTIVE_SECS &&
                                 memcmp(changed->last_fwd_mac, p->mac_addr, N2N_MAC_SIZE) == 0)) );
-        if ( communicating )
+        if ( communicating &&
+             p->sockets[0].family != 0 && changed->sockets[0].family != 0 )
+        {
+            /* Always wake BOTH sides together: unilateral PUNCH cannot open a
+             * symmetric/port-restricted NAT pair. */
             sn_send_punch_info( sss, community, p, changed );
+            sn_send_punch_info( sss, community, changed, p );
+        }
     }
     /* Then the plain PEER_INFO (no PUNCH) to everyone else, so they just
      * refresh their local info without starting a punch. */
@@ -2899,7 +2926,7 @@ static int is_relay_capable( const struct peer_info * peer )
     if (!peer) return 0;
     if (!N2N_NAT_RELAY_CAPABLE(peer->nat_type)) return 0;
     if (peer->sock.family != AF_INET) return 0;
-    return !is_private_ipv4(peer->sock.addr.v4);
+    return !ipv4_is_nonpublic(peer->sock.addr.v4);
 }
 
 /* Pick the community's relay among registered edges (excludes a given MAC so
@@ -3155,8 +3182,8 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
     memset(&pi, 0, sizeof(pi));
     memcpy( pi.mac, other->mac_addr, N2N_MAC_SIZE );
     pi.aflags = N2N_AFLAGS_PUNCH_REQUEST;
-    if (other->num_sockets > 1 && other->sockets[1].family != 0 &&
-        other->sockets[1].port != 0)
+    if (other->num_sockets > 1 &&
+        sn_lan_sock_valid(&other->sockets[1], NULL))
         pi.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
     /* Always put IPv4 in sockets[0] if available, so both addresses are carried */
     if (other->sock.family == AF_INET)
@@ -3897,10 +3924,6 @@ static int process_udp( n2n_sn_t * sss,
         struct peer_info *target = find_peer_by_mac( sss->edges, query.targetMac );
         if ( target )
         {
-            /* Punch pair: the first QUERY forms the pair; while handoffs are
-             * live the direct reply is suppressed (double PUNCH traffic).
-             * A stale pair (punches stopped) gets its reply back, waking a
-             * fresh round. */
             struct peer_info *requester = find_peer_by_mac( sss->edges, query.srcMac );
             int pair_new = sn_pair_touch( sss, cmn.community,
                                           query.srcMac, query.targetMac, now );
@@ -3917,11 +3940,15 @@ static int process_udp( n2n_sn_t * sss,
                         pp->b_reg = now;
                 }
             }
-            struct sn_punch_pair *qpair = sn_pair_find( sss, cmn.community,
-                                                        query.srcMac, query.targetMac );
-            int reply = pair_new || !qpair ||
-                        ( now - qpair->last_exchanged ) >= PUNCH_QUERY_REFRESH_SECS;
-            if ( reply )
+            /* r278-style edge punching sends PROBE only and never re-registers
+             * with PUNCH_ROUND, so every QUERY must wake BOTH sides.  Each side
+             * is judged independently: the requester gets the target's PUNCH
+             * whenever the target has an endpoint (reply goes to the real
+             * recvfrom source), and the target gets the requester's PUNCH
+             * whenever the requester record exists (falling back to the
+             * recvfrom source for the requester address). */
+            int target_ok = ( target->sockets[0].family != 0 );
+            if ( target_ok )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
             cmn2.ttl   = N2N_DEFAULT_TTL;
@@ -3932,8 +3959,7 @@ static int process_udp( n2n_sn_t * sss,
             memcpy( pi.mac, query.targetMac, N2N_MAC_SIZE );
             pi.aflags = N2N_AFLAGS_PUNCH_REQUEST;
             if (target->num_sockets > 1 &&
-                target->sockets[1].family != 0 &&
-                target->sockets[1].port != 0)
+                sn_lan_sock_valid(&target->sockets[1], NULL))
                 pi.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
             /* Always put IPv4 in sockets[0] if available, so both addresses are carried */
             if (target->sock.family == AF_INET)
@@ -3970,8 +3996,10 @@ static int process_udp( n2n_sn_t * sss,
             }
             }
 
-            /* Simultaneous open: also push A's address to B so B punches back */
-            if ( requester && reply )
+            /* Simultaneous open: also push A's address to B so B punches back.
+             * This is NOT gated on target_ok beyond target's send address: as
+             * long as requester exists we wake the target too. */
+            if ( requester && target_ok )
             {
                 n2n_PEER_INFO_t pi2;
                 n2n_common_t    cmn3;
@@ -3989,14 +4017,16 @@ static int process_udp( n2n_sn_t * sss,
                 memcpy( pi2.mac, query.srcMac, N2N_MAC_SIZE );
                 pi2.aflags = N2N_AFLAGS_PUNCH_REQUEST;
                 if (requester->num_sockets > 1 &&
-                    requester->sockets[1].family != 0 &&
-                    requester->sockets[1].port != 0)
+                    sn_lan_sock_valid(&requester->sockets[1], NULL))
                     pi2.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
-                /* Always put IPv4 in sockets[0] if available */
+                /* Always put IPv4 in sockets[0] if available; fall back to the
+                 * real recvfrom source so a target PUNCH is never skipped. */
                 if (requester->sock.family == AF_INET)
                     pi2.sockets[0] = requester->sock;
                 else if (requester->sock6.family == AF_INET6)
                     pi2.sockets[0] = requester->sock6;
+                else
+                    sock_from_sender(&pi2.sockets[0], sender_sock);
                 if (pi2.aflags & N2N_AFLAGS_LOCAL_SOCKET)
                     pi2.sockets[1] = requester->sockets[1];
                 if (requester->sock6.family == AF_INET6) {
@@ -4443,7 +4473,7 @@ static int process_udp( n2n_sn_t * sss,
 
         /* NAT type/address changed with a stable registration: push the fresh
          * PEER_INFO to the community, else peers keep pointing at the abandoned endpoint. */
-        if ( is_new_edge == 2 || is_new_edge == 3 )
+        if ( is_new_edge == 1 || is_new_edge == 2 || is_new_edge == 3 )
             push_nat_to_community( sss,
                                    find_peer_by_mac(sss->edges, reg.edgeMac),
                                    cmn.community, is_new_edge == 3 );
@@ -4542,8 +4572,7 @@ static int process_udp( n2n_sn_t * sss,
                     else if (p->sock6.family == AF_INET6)
                         pi.sockets[0] = p->sock6;
                     if (p->num_sockets > 1 &&
-                        p->sockets[1].family != 0 &&
-                        p->sockets[1].port != 0)
+                        sn_lan_sock_valid(&p->sockets[1], NULL))
                     {
                         pi.aflags = N2N_AFLAGS_LOCAL_SOCKET;
                         pi.sockets[1] = p->sockets[1];

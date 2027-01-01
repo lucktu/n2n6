@@ -567,6 +567,16 @@ uint32_t ip4_prefixlen_to_netmask(uint8_t prefixlen) {
     return prefixlen ? htonl(~((1 << (32 - prefixlen)) - 1)) : 0;
 }
 
+int ipv4_is_nonpublic(const uint8_t addr[IPV4_SIZE]) {
+    if (addr[0] == 10) return 1;
+    if (addr[0] == 172 && addr[1] >= 16 && addr[1] <= 31) return 1;
+    if (addr[0] == 192 && addr[1] == 168) return 1;
+    if (addr[0] == 100 && addr[1] >= 64 && addr[1] <= 127) return 1;
+    if (addr[0] == 169 && addr[1] == 254) return 1;
+    if (addr[0] == 127) return 1;
+    return 0;
+}
+
 /* @return zero if the two sockets are equivalent. */
 int sock_equal( const n2n_sock_t * a,
                 const n2n_sock_t * b )
