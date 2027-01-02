@@ -661,12 +661,50 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
 #endif
     }
 
-    if (has_ipv4 && has_ipv6)
-        traceEvent(TRACE_NORMAL, "Edge support: IPv4+IPv6 (dual-stack)");
-    else if (has_ipv6)
+    /* A bound IPv6 socket plus a non-link-local address does NOT mean IPv6 is
+     * usable: a router without IPv6 upstream still hands GUAs to its LAN while
+     * the host has no IPv6 route at all ("Network is unreachable"). Probe the
+     * routing table with a throw-away connected UDP socket - for UDP, connect()
+     * only resolves a route and sends nothing. */
+    int ipv6_routed = 0;
+    if ( eee->udp_sock6 != -1 && eee->own_ipv6.family == AF_INET6 ) {
+        int probe_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+        if ( probe_fd >= 0 ) {
+            struct sockaddr_in6 dst;
+            static const uint8_t public_v6[16] = {
+                0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88 };
+            memset(&dst, 0, sizeof(dst));
+            dst.sin6_family = AF_INET6;
+            dst.sin6_port = htons(53);
+            memcpy(&dst.sin6_addr, public_v6, 16);
+            if ( connect(probe_fd, (struct sockaddr*)&dst, sizeof(dst)) == 0 )
+                ipv6_routed = 1;
+            closesocket(probe_fd);
+        }
+        /* No route: stop advertising this GUA, otherwise peers keep probing an
+         * address that cannot possibly answer. */
+        if ( !ipv6_routed )
+            memset(&eee->own_ipv6, 0, sizeof(n2n_sock_t));
+    }
+
+    if ( has_ipv4 && ipv6_routed ) {
+        char v6buf[INET6_ADDRSTRLEN];
+        v6buf[0] = '\0';
+        inet_ntop(AF_INET6, eee->own_ipv6.addr.v6, v6buf, sizeof(v6buf));
+        traceEvent(TRACE_NORMAL, "Edge IPv6 usable: %s", v6buf);
+    } else if ( has_ipv4 ) {
+        if ( eee->udp_sock6 != -1 && has_ipv6 )
+            traceEvent(TRACE_NORMAL, "Edge IPv6 unusable: no route");
+        else if ( eee->udp_sock6 != -1 )
+            traceEvent(TRACE_NORMAL, "Edge IPv6 unusable: no global address");
+        else
+            traceEvent(TRACE_NORMAL, "Edge support: IPv4 only");
+    } else if ( eee->udp_sock6 != -1 ) {
         traceEvent(TRACE_NORMAL, "Edge support: IPv6 only");
-    else
-        traceEvent(TRACE_NORMAL, "Edge support: IPv4 only");
+    } else {
+        traceEvent(TRACE_NORMAL, "Edge support: no usable socket");
+    }
 
     return 0;
 }
@@ -6278,14 +6316,13 @@ process_n2n_packet:
                                 if ( !eee->addr_rewritten ) {
                                     eee->addr_rewritten = 1;
                                     traceEvent(TRACE_NORMAL,
-                                               "Address self-check: SN sees port %u but UPnP maps %u - NAT rewrites the mapping (wide port spray)",
+                                               "NAT rewrote port: SN %u vs UPnP %u (wide spray)",
                                                (unsigned)eee->my_public_sock.port,
                                                (unsigned)eee->upnp_mapped_port);
                                 }
                             } else if ( eee->addr_rewritten && eee->upnp_mapped_port != 0 ) {
                                 eee->addr_rewritten = 0;
-                                traceEvent(TRACE_NORMAL,
-                                           "Address self-check: SN port matches our UPnP mapping again");
+                                traceEvent(TRACE_NORMAL, "NAT port matches UPnP again");
                             }
                             int suppress_ack = 0; /* fixed-port restore: keep verdict, skip observations */
                             if (old_pub.family != 0 &&
