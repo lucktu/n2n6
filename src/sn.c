@@ -93,11 +93,32 @@ static int sn_get_device_mac(n2n_mac_t out_mac);
 #endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 /* <net/if.h> excluded: n2n.h already pulls <linux/if.h>; including both redefines IFF_* / struct ifreq */
 #define SOCKET_INVALID -1
 #define CLOSE_SOCKET(s) close(s)
 #endif
+
+/* Wall clock in milliseconds (low 32 bits). This is the shared reference for
+ * synchronised hole punching: both edges receive the same stamp and convert it
+ * into a local wait, so they open their NAT mappings at the same instant no
+ * matter how wrong their own clocks are. */
+static uint32_t sn_wall_ms( void )
+{
+#ifdef _WIN32
+    FILETIME ft;
+    ULARGE_INTEGER li;
+    GetSystemTimeAsFileTime( &ft );
+    li.LowPart  = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+    return (uint32_t)( li.QuadPart / 10000ULL );
+#else
+    struct timeval tv;
+    gettimeofday( &tv, NULL );
+    return (uint32_t)( (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)( tv.tv_usec / 1000 ) );
+#endif
+}
 
 /* Read a parameter file (one option per line, '#' comments, lines folded
  * into a single space-separated command line) into linebuffer. */
@@ -3209,6 +3230,8 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
     pi.assigned_ip = other->assigned_ip;
     /* Carry the peer's NAT type so edge mgmt can display it */
     pi.aflags |= N2N_NAT_AFLAGS(other->nat_type);
+    /* Shared timestamp: both sides derive the same fire instant from it */
+    pi.sn_time_ms = sn_wall_ms();
 
     encode_PEER_INFO( encbuf, &encx, &cmn2, &pi );
     if ( self->sockets[0].family != 0 &&
@@ -3947,6 +3970,10 @@ static int process_udp( n2n_sn_t * sss,
              * recvfrom source), and the target gets the requester's PUNCH
              * whenever the requester record exists (falling back to the
              * recvfrom source for the requester address). */
+            /* One stamp for both sides of this QUERY: identical value => identical
+             * derived fire instant (a per-PUNCH stamp could fall in different
+             * 100ms buckets and re-introduce skew). */
+            uint32_t punch_ts = sn_wall_ms();
             int target_ok = ( target->sockets[0].family != 0 );
             if ( target_ok )
             {
@@ -3987,6 +4014,7 @@ static int process_udp( n2n_sn_t * sss,
             pi.assigned_ip = target->assigned_ip;
             /* Carry the peer's NAT type so edge mgmt can display it */
             pi.aflags |= N2N_NAT_AFLAGS(target->nat_type);
+            pi.sn_time_ms = punch_ts;
 
             encode_PEER_INFO( encbuf, &encx, &cmn2, &pi );
             {
@@ -4047,6 +4075,7 @@ static int process_udp( n2n_sn_t * sss,
                 }
                 pi2.assigned_ip = requester->assigned_ip;
                 pi2.aflags |= N2N_NAT_AFLAGS(requester->nat_type);
+                pi2.sn_time_ms = punch_ts;
 
                 encode_PEER_INFO( encbuf2, &encx2, &cmn3, &pi2 );
                 /* Send to B via appropriate socket */

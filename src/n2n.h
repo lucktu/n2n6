@@ -275,6 +275,8 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     time_t              last_punch_probe;  /* time last punch PROBE was sent */
     time_t              last_punch_query;  /* time last QUERY_PEER was sent during the punch window */
+    time_t              punch_sync_at;     /* next whole-second-aligned bilateral burst (0 = none pending) */
+    uint64_t            punch_fire_ms;     /* local deadline derived from the SN stamp (0 = none) */
     uint8_t             register_retry_count; /* REGISTER retries after PROBE_ACK */
     time_t              last_register_sent;   /* time last PROBE_ACK-triggered REGISTER was sent */
     uint8_t             psp_logged;        /* PsP log dedup flag */
@@ -576,6 +578,7 @@ struct n2n_edge
     time_t              start_time;
 
     n2n_sock_t          my_public_sock;
+    uint8_t             addr_rewritten;    /* 1 = SN-observed port differs from our UPnP mapping (NAT rewrites it) */
 
     /* NAT detection: twin probes to the SN's two ports + helper-socket bounce for cone sub-types */
     uint8_t             nat_type;       /* N2N_NAT_* */

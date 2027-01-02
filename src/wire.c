@@ -847,6 +847,8 @@ size_t encode_PEER_INFO( uint8_t * base, size_t * idx,
     retval += encode_buf( base, idx, pkt->os_name, sizeof(pkt->os_name) );
     /* Append assigned_ip for backward compat; old edges ignore extra bytes */
     retval += encode_uint32( base, idx, pkt->assigned_ip );
+    /* SN timestamp for synchronised punching; ignored by peers that don't know it */
+    retval += encode_uint32( base, idx, pkt->sn_time_ms );
     return retval;
 }
 
@@ -878,6 +880,11 @@ size_t decode_PEER_INFO( n2n_PEER_INFO_t * pkt,
         retval += decode_uint32( &pkt->assigned_ip, base, rem, idx );
     else
         pkt->assigned_ip = 0;
+    /* sn_time_ms: optional, appended by new supernodes (0 = old SN, no sync) */
+    if ( *rem >= sizeof(pkt->sn_time_ms) )
+        retval += decode_uint32( &pkt->sn_time_ms, base, rem, idx );
+    else
+        pkt->sn_time_ms = 0;
     return retval;
 }
 

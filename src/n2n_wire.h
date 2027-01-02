@@ -477,6 +477,8 @@ typedef struct n2n_PEER_INFO {
     char       version[8];  /* peer edge version string (optional, may be empty) */
     char       os_name[16]; /* peer OS name (optional, may be empty) */
     uint32_t   assigned_ip; /* peer's n2n virtual LAN IP address (0 if unknown) */
+    uint32_t   sn_time_ms;  /* SN wall clock (ms, low 32 bits) when this PUNCH was built;
+                             * lets both sides fire at the same instant (0 = not provided) */
 } n2n_PEER_INFO_t;
 
 size_t encode_PEER_INFO( uint8_t * base, size_t * idx,

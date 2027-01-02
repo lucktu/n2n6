@@ -47,6 +47,7 @@
 #endif
 #else
 #include <resolv.h>
+#include <sys/time.h>
 #endif
 
 /* reallocarray compatibility for older glibc versions.
@@ -68,6 +69,9 @@
 #define PUNCH_TIMEOUT                   7    /* sec: give up hole-punch after this */
 #define PUNCH_FAST_RETRIES              3    /* fast 40s retries before entering the slow cycle */
 #define PUNCH_SLOW_RETRY_SECS           300  /* endless slow punch cycle: never abandon a peer */
+#define PUNCH_SPRAY_PORTS               12   /* predicted-port spray half-width (symmetric-NAT birthday overlap) */
+#define PUNCH_SPRAY_PORTS_WIDE          32   /* widened spray when our own mapping is known to be rewritten */
+#define PUNCH_IPV6_BURST                3    /* extra IPv6 PROBEs at punch start: the no-NAT path answers fast */
 #define PUNCH_IDLE_ARM_SECS             15   /* re-arm a peer stuck between states (lost push) */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
@@ -1694,6 +1698,92 @@ static void send_probe( n2n_edge_t * eee, const n2n_sock_t * peer_sock, const n2
     sendto_sock(sock_for_dest(eee, peer_sock), pktbuf, idx, peer_sock);
 }
 
+static int is_empty_ip_address( const n2n_sock_t * sock );
+static int valid_lan_sock( const n2n_sock_t *s );
+
+/** Send a PROBE without the per-packet INFO log (port spray / bursts). */
+static void send_probe_silent( n2n_edge_t * eee, const n2n_sock_t * peer_sock, const n2n_mac_t dstMac )
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    size_t idx = 0;
+    n2n_common_t cmn;
+    n2n_PROBE_t probe;
+
+    if ( !peer_sock || peer_sock->family == 0 || peer_sock->port == 0 ) return;
+
+    memset(&cmn, 0, sizeof(cmn));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc = n2n_probe;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+
+    memcpy(probe.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+    memcpy(probe.dstMac, dstMac, N2N_MAC_SIZE);
+
+    encode_PROBE(pktbuf, &idx, &cmn, &probe);
+    sendto_sock(sock_for_dest(eee, peer_sock), pktbuf, idx, peer_sock);
+}
+
+/** Predicted-port spray. Symmetric NATs allocate the external port of a fresh
+ *  mapping close to (often just above) the last one, so the port the SN saw for
+ *  this peer is a good anchor: probe a window around it. Both sides spray, so
+ *  the two mappings collide with high probability (birthday-paradox overlap). */
+static void spray_punch_ports( n2n_edge_t * eee, struct peer_info * p )
+{
+    n2n_sock_t probe_sock;
+    int width, sent = 0, d;
+
+    if ( !p || p->sock.family != AF_INET || p->sock.port == 0 ) return;
+
+    width = eee->addr_rewritten ? PUNCH_SPRAY_PORTS_WIDE : PUNCH_SPRAY_PORTS;
+    probe_sock = p->sock;
+
+    for ( d = 1; d <= width; d++ ) {
+        unsigned up = (unsigned)p->sock.port + (unsigned)d;
+        unsigned dn = (unsigned)p->sock.port - (unsigned)d;
+        if ( up <= 65535 ) {
+            probe_sock.port = (uint16_t)up;
+            send_probe_silent( eee, &probe_sock, p->mac_addr );
+            sent++;
+        }
+        if ( dn >= 1 ) {
+            probe_sock.port = (uint16_t)dn;
+            send_probe_silent( eee, &probe_sock, p->mac_addr );
+            sent++;
+        }
+    }
+
+    {
+        MACSTR_TMP(mac_tmp);
+        traceEvent( TRACE_INFO, "Port spray: %d predicted ports probed for %s (anchor %u)",
+                    sent, macaddr_str( mac_tmp, p->mac_addr ), (unsigned)p->sock.port );
+    }
+}
+
+/** Fire one PROBE at every known candidate path at once (SN address, IPv6,
+ *  LAN). Any single arrival establishes the link (trust-on-receipt), so the
+ *  chance of success is the union of the paths, not any one of them. */
+static void probe_all_paths( n2n_edge_t * eee, struct peer_info * p )
+{
+    int i;
+
+    if ( !p ) return;
+
+    if ( p->sock.family == AF_INET && eee->udp_sock != -1 )
+        send_probe_silent( eee, &p->sock, p->mac_addr );
+
+    if ( p->sock6.family == AF_INET6 && !is_empty_ip_address( &p->sock6 ) &&
+         eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1 ) {
+        for ( i = 0; i < PUNCH_IPV6_BURST; i++ )
+            send_probe_silent( eee, &p->sock6, p->mac_addr );
+    }
+
+    for ( i = 1; i < p->num_sockets; i++ ) {
+        if ( valid_lan_sock( &p->sockets[i] ) )
+            send_probe_silent( eee, &p->sockets[i], p->mac_addr );
+    }
+}
+
 /** Send PROBE_ACK directly to peer: tell srcMac what addr we observed from their PROBE */
 static void send_probe_ack( n2n_edge_t * eee,
                             const n2n_mac_t srcMac,
@@ -1724,13 +1814,26 @@ static void send_probe_ack( n2n_edge_t * eee,
     sendto_sock(sock_for_dest(eee, observed_addr), pktbuf, idx, observed_addr);
 }
 
-static int is_empty_ip_address( const n2n_sock_t * sock );
-static int valid_lan_sock( const n2n_sock_t *s );
 void try_send_register_lan( n2n_edge_t * eee,
                             uint8_t from_supernode,
                             const n2n_mac_t mac,
                             const n2n_sock_t * peer,
                             const n2n_sock_t * local_sock );
+
+/* Local millisecond clock. Only elapsed time matters here: the shared
+ * reference is the SN timestamp carried in PUNCH, so a wrong local clock
+ * cannot desynchronise the two ends. */
+#define PUNCH_SYNC_GRID_MS   100   /* fire instants land on this SN-clock grid */
+static uint64_t edge_wall_ms( void )
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timeval tv;
+    gettimeofday( &tv, NULL );
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)( tv.tv_usec / 1000 );
+#endif
+}
 
 /** Start hole-punch for a peer: send PROBE directly, record punch start time */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
@@ -1755,15 +1858,9 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 
     int punched = 0;
 
-    /* Try IPv4 punch if both sides have IPv4 */
-    if ( peer_has_ipv4 && we_have_ipv4 ) {
-        send_probe(eee, &peer->sock, peer->mac_addr);
-        punched = 1;
-        traceEvent(TRACE_INFO, "IPv4 hole-punch started for %s",
-                   macaddr_str(mac_tmp, peer->mac_addr));
-    }
-
-    /* Try IPv6 punch if both sides have IPv6 */
+    /* IPv6 first: between two dual-stack hosts there is no NAT in the way, so
+     * this path is deterministic - fire it before anything else. IPv4 and LAN
+     * stay in parallel; any single arrival establishes the link. */
     if ( peer_has_ipv6 && we_have_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
         punched = 1;
@@ -1771,10 +1868,31 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
                    macaddr_str(mac_tmp, peer->mac_addr));
     }
 
+    /* IPv4 punch (SN-observed address) plus every other candidate path */
+    if ( peer_has_ipv4 && we_have_ipv4 ) {
+        send_probe(eee, &peer->sock, peer->mac_addr);
+        punched = 1;
+        traceEvent(TRACE_INFO, "IPv4 hole-punch started for %s",
+                   macaddr_str(mac_tmp, peer->mac_addr));
+    }
+
+    /* Union of paths: SN address + IPv6 + LAN fired together (trust-on-receipt). */
+    probe_all_paths( eee, peer );
+
+    /* Predicted-port spray: covers symmetric / CGNAT mappings whose port the
+     * SN cannot observe. Cheap, and both sides spray the same way. */
+    if ( peer_has_ipv4 )
+        spray_punch_ports( eee, peer );
+
     if (punched) {
         peer->punch_start_time = n2n_now();
         peer->last_punch_probe = peer->punch_start_time;
         peer->last_punch_query = peer->punch_start_time;
+        /* Synchronised second wave on the next whole-second boundary: both
+         * ends align to the same wall-clock second, so the two NAT mappings
+         * are created together instead of whenever each PUNCH happened to
+         * arrive. */
+        peer->punch_sync_at = ((peer->punch_start_time / 2) + 1) * 2;
     }
 }
 
@@ -1818,6 +1936,32 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             }
         }
 
+        /* SN-synchronised wave: the SN stamped the PUNCH with its own clock, so
+         * both ends derive the same fire instant and open their NAT mappings
+         * together - independent of how wrong either local clock is. */
+        if ( scan->punch_fire_ms != 0 && edge_wall_ms() >= scan->punch_fire_ms )
+        {
+            scan->punch_fire_ms = 0;
+            probe_all_paths( eee, scan );
+            if ( scan->sock.family == AF_INET )
+                spray_punch_ports( eee, scan );
+            traceEvent(TRACE_INFO, "SN-synchronised punch burst for %s",
+                       macaddr_str(mac_tmp, scan->mac_addr));
+        }
+
+        /* Synchronised second wave: aligned to an absolute even second instead
+         * of "arrival + 1s", so both ends always fire inside the same second
+         * regardless of how far apart their two PUNCHes arrived. */
+        if ( scan->punch_sync_at != 0 && now >= scan->punch_sync_at )
+        {
+            scan->punch_sync_at = 0;
+            probe_all_paths( eee, scan );
+            if ( scan->sock.family == AF_INET )
+                spray_punch_ports( eee, scan );
+            traceEvent(TRACE_INFO, "Synchronised punch burst for %s at %ld",
+                       macaddr_str(mac_tmp, scan->mac_addr), (long)now);
+        }
+
         if ( scan->punch_start_time != 0 &&
              !scan->punch_failed &&
              (now - scan->punch_start_time) > PUNCH_TIMEOUT )
@@ -1834,22 +1978,11 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                     (now - scan->punch_start_time) <= 5 &&
                     (now - scan->last_punch_probe) >= 1 )
         {
-            /* Retransmit PROBE every 1s for first 5s */
-            int sent_probe = 0;
-            if ( scan->sock.family == AF_INET && eee->udp_sock != -1 ) {
-                send_probe(eee, &scan->sock, scan->mac_addr);
-                sent_probe = 1;
-            }
-            if ( scan->sock6.family == AF_INET6 &&
-                 !is_empty_ip_address(&scan->sock6) &&
-                 eee->own_ipv6.family == AF_INET6 &&
-                 eee->udp_sock6 != -1 ) {
-                send_probe(eee, &scan->sock6, scan->mac_addr);
-                sent_probe = 1;
-            }
-            if (sent_probe) {
-                scan->last_punch_probe = now;
-            }
+            /* Retransmit every candidate path once per second for the first
+             * 5s: IPv4 (SN address), IPv6 burst and LAN, without duplicate
+             * packets or one log line per socket. */
+            probe_all_paths( eee, scan );
+            scan->last_punch_probe = now;
             /* Re-send the QUERY during the window too: a lost SN PUNCH push
              * would leave us punching alone. Re-querying re-wakes the peer
              * so both windows keep overlapping even in a lossy phase. */
@@ -2073,6 +2206,14 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                 if ( scan->keepalive_fails >= KEEPALIVE_MAX_FAILS ) {
                     traceEvent(TRACE_NORMAL, "Keepalive: peer %s unreachable, clearing P2P state for relay",
                                PEER_ID(mac_tmp, scan));
+                    /* IPv6-first demotion: if the promoted no-NAT path died,
+                     * fall back to the NAT path instead of re-punching IPv6. */
+                    if ( scan->sock.family == AF_INET6 &&
+                         scan->sockets[0].family == AF_INET ) {
+                        scan->sock = scan->sockets[0];
+                        traceEvent(TRACE_NORMAL, "IPv6 path lost for %s - falling back to IPv4",
+                                   PEER_ID(mac_tmp, scan));
+                    }
                     /* Stay in known_peers: relay keeps data flowing while QUERY_PEER re-punches. */
                     scan->direct_seen        = 0;
                     scan->punch_start_time   = 0;
@@ -5249,9 +5390,12 @@ process_n2n_packet:
                     } else if (scan->num_sockets > 1) {
                         scan->num_sockets = 1;
                     }
-                    /* IPv6-priority: a direct REGISTER over IPv6 proves the
-                     * no-NAT path - migrate the active path to it. */
-                    maybe_promote_ipv6( eee, scan, orig_sender );
+                    /* IPv6-priority: a REGISTER arriving directly over IPv6
+                     * proves the no-NAT path - migrate the active path to it.
+                     * Only the real socket sender counts (a REGISTER relayed by
+                     * the SN carries a claimed address that proves nothing). */
+                    if ( !from_supernode )
+                        maybe_promote_ipv6( eee, scan, &sender );
 
                     /* Update version/os_name from REGISTER */
                     if (reg.version[0] != '\0') {
@@ -5711,6 +5855,8 @@ process_n2n_packet:
             pending->punch_reset_time = 0;
             pending->register_retry_count = 0;
             pending->psp_logged = 0;
+            pending->punch_sync_at = 0;
+            pending->punch_fire_ms = 0;
 
             int lan_ok = (pending->num_sockets >= 2 &&
                           valid_lan_sock(&pending->sockets[1]));
@@ -5740,6 +5886,25 @@ process_n2n_packet:
             } else if (pending->sock6.family == AF_INET6) {
                 try_send_register(eee, 1, pi.mac, &pending->sock6);
                 send_register(eee, &pending->sock6);
+            }
+
+            /* SN-synchronised fire: turn the SN's stamp into a local deadline on
+             * the shared 100ms grid. Both ends compute the same target instant
+             * (in SN time), so the mappings are created together even if our
+             * own clock is minutes off. Falls back to the local whole-second
+             * alignment when talking to an older SN that sends no stamp. */
+            if (pi.sn_time_ms != 0) {
+                uint32_t target   = ((pi.sn_time_ms / PUNCH_SYNC_GRID_MS) + 1u) * PUNCH_SYNC_GRID_MS;
+                int32_t  wait_ms  = (int32_t)(target - pi.sn_time_ms);
+                macstr_t sync_mac;
+                memset(sync_mac, 0, sizeof(sync_mac));
+                if (wait_ms < 0) wait_ms = 0;
+                pending->punch_fire_ms = edge_wall_ms() + (uint64_t)wait_ms;
+                pending->punch_sync_at = 0;   /* SN-driven sync replaces the local one */
+                traceEvent(TRACE_INFO, "SN-synchronised punch for %s in %dms",
+                           macaddr_str(sync_mac, pending->mac_addr), wait_ms);
+            } else {
+                pending->punch_fire_ms = 0;
             }
 
             PEERS_UNLOCK(eee);
@@ -6102,6 +6267,26 @@ process_n2n_packet:
                             /* Store our public address as seen by the SN; log on change */
                             n2n_sock_t old_pub = eee->my_public_sock;
                             eee->my_public_sock = ra.sock;
+
+                            /* Address self-check: when the SN observes a different
+                             * port than the one our UPnP mapping handed out, some
+                             * NAT in the path rewrites the mapping, so the
+                             * SN-reported address cannot be trusted for punching
+                             * and the predicted-port spray has to widen. */
+                            if ( eee->upnp_mapped_port != 0 &&
+                                 eee->my_public_sock.port != eee->upnp_mapped_port ) {
+                                if ( !eee->addr_rewritten ) {
+                                    eee->addr_rewritten = 1;
+                                    traceEvent(TRACE_NORMAL,
+                                               "Address self-check: SN sees port %u but UPnP maps %u - NAT rewrites the mapping (wide port spray)",
+                                               (unsigned)eee->my_public_sock.port,
+                                               (unsigned)eee->upnp_mapped_port);
+                                }
+                            } else if ( eee->addr_rewritten && eee->upnp_mapped_port != 0 ) {
+                                eee->addr_rewritten = 0;
+                                traceEvent(TRACE_NORMAL,
+                                           "Address self-check: SN port matches our UPnP mapping again");
+                            }
                             int suppress_ack = 0; /* fixed-port restore: keep verdict, skip observations */
                             if (old_pub.family != 0 &&
                                 sock_equal(&old_pub, &eee->my_public_sock) != 0)
