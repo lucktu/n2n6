@@ -274,6 +274,7 @@ struct peer_info {
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     time_t              last_punch_probe;  /* time last punch PROBE was sent */
+    time_t              last_punch_query;  /* time last QUERY_PEER was sent during the punch window */
     uint8_t             register_retry_count; /* REGISTER retries after PROBE_ACK */
     time_t              last_register_sent;   /* time last PROBE_ACK-triggered REGISTER was sent */
     uint8_t             psp_logged;        /* PsP log dedup flag */
